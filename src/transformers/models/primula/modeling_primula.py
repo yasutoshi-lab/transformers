@@ -717,6 +717,18 @@ class PrimulaModel(PrimulaPreTrainedModel):
     def set_input_embeddings(self, value):
         self.embed_tokens = value
 
+    def compile_blocks(self) -> None:
+        """`torch.compile` the MLP and pre-norms of every layer (fuses the fp32 element-wise ops).
+
+        MLP と pre-norm だけを compile する。2B・4K の smoke では、活性化のメモリが約 3 割減り、速度が約 3 割上がった
+        （attention は FlexAttention 側で compile 済み）。
+        """
+        for name in ("rosette", "scape", "corolla"):
+            for layer in getattr(self, name, []):
+                layer.mlp.compile()
+                layer.attn_norm.compile()
+                layer.mlp_norm.compile()
+
     # -- helpers -----------------------------------------------------------
 
     def _type_index(self, tau: int) -> int:
@@ -908,7 +920,7 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
 
 
 def fused_linear_cross_entropy(
-    hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, chunk_size: int = 4096
+    hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor, chunk_size: int = 1024
 ) -> torch.Tensor:
     """Sum of cross-entropies of `hidden @ weight.T` against `labels` (all labels must be valid).
 
