@@ -30,6 +30,7 @@ Parcae 型の縮小的な入力注入・乱数の初期状態・TBPTT。
 """
 
 import math
+import zlib
 from dataclasses import dataclass
 
 import torch
@@ -679,6 +680,31 @@ class PrimulaPreTrainedModel(PreTrainedModel):
             nn.init.zeros_(module.log_A)
             module.delta.fill_(float(self.config.injection_delta_init))
             nn.init.ones_(module.B)
+
+    @torch.no_grad()
+    def init_weights_by_name(self, seed: int) -> None:
+        """Re-initialise every module from an RNG seeded by `(seed, module name)`.
+
+        モジュール名と seed から決めた乱数で、各モジュールを初期化し直す。構成の違うモデル
+        （例: `readout="corolla"` だけが持つ `w_d`）でも、名前が同じモジュールは同じ初期値になるので、
+        代理実験のアーム間で共通パラメータの初期値がそろう。共有（tie）された重みは最初の 1 回だけ初期化する。
+
+        Args:
+            seed (int): Base seed.
+
+        Returns:
+            None
+        """
+        seen: set[int] = set()
+        for name, module in self.named_modules():
+            own = [id(q) for q in module.parameters(recurse=False)]
+            if own and all(i in seen for i in own):
+                continue
+            seen.update(own)
+            mixed = torch.tensor([(seed ^ zlib.crc32(name.encode())) & 0xFFFFFFFF], dtype=torch.int64)
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(int(_hash32(mixed).item()))
+                self._init_weights(module)
 
 
 class PrimulaModel(PrimulaPreTrainedModel):

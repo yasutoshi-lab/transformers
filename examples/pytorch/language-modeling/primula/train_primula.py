@@ -278,13 +278,28 @@ def latest_ckpt(out: Path) -> Path | None:
     return c[-1] if c else None
 
 
-def save_ckpt(out: Path, step: int, model, opt, keep: int) -> None:
+RUN_KEYS = ("data", "ratios", "seq_len", "global_batch", "total_steps", "lr", "warmup_steps", "schedule",
+            "decay_steps", "full_backprop_steps", "loop_choices", "loop_probs", "seed", "weight_decay", "clip")
+
+
+def run_signature(a, world: int, model) -> dict:
+    """Settings that must not change across a resume (sample order, R / h0 draws, schedule, model)."""
+    sig = {k: str(getattr(a, k)) for k in RUN_KEYS}
+    sig["world"] = world
+    cfg = {k: v for k, v in model.config.to_diff_dict().items() if k not in ("transformers_version", "_name_or_path")}
+    sig["model"] = json.dumps(cfg, sort_keys=True, default=str)
+    return sig
+
+
+def save_ckpt(out: Path, step: int, model, opt, keep: int, run: dict | None = None) -> None:
     d = out / f"ckpt-{step:07d}"
+    if (d / "state.pt").exists():  # same step already saved (e.g. pause right after a periodic save)
+        return
     tmp = out / f".tmp-ckpt-{step:07d}"
     tmp.mkdir(parents=True, exist_ok=True)
-    torch.save({"step": step, "model": model.state_dict(), "opt": opt.state_dict()}, tmp / "state.pt")
+    torch.save({"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "run": run}, tmp / "state.pt")
     model.config.save_pretrained(tmp)
-    if d.exists():
+    if d.exists():  # leftover without state.pt
         import shutil
 
         shutil.rmtree(d)
@@ -367,15 +382,28 @@ def main() -> None:
     cfg = PrimulaConfig.from_json_file(str(a.model_config))
     cfg.attn_backend = "flex"
     torch.manual_seed(a.seed)
-    model = PrimulaForCausalLM(cfg).to(dev)
+    model = PrimulaForCausalLM(cfg)
+    # 名前ごとの乱数で初期化し、構成の違うアーム（例: G と H）でも共通パラメータの初期値をそろえる
+    model.init_weights_by_name(a.seed)
+    model = model.to(dev)
     opt = torch.optim.AdamW(param_groups(model, a.weight_decay), lr=a.lr, betas=(a.beta1, a.beta2), fused=True)
+    run = run_signature(a, world, model)
     start = 0
     ck = latest_ckpt(a.out)
     if ck is not None:
-        st = torch.load(ck, map_location=dev, weights_only=False)
+        st = torch.load(ck, map_location="cpu", weights_only=False)  # CPU: do not leave a GPU copy behind
+        saved = st.get("run")
+        if saved is None:
+            if rank == 0:
+                print("[resume] checkpoint has no run signature; skipping the consistency check", flush=True)
+        else:
+            diff = {k: (saved.get(k), v) for k, v in run.items() if saved.get(k) != v}
+            if diff:
+                raise SystemExit(f"[resume] settings differ from {ck}: {diff}")
         model.load_state_dict(st["model"])
         opt.load_state_dict(st["opt"])
         start = st["step"]
+        del st
         if rank == 0:
             print(f"[resume] {ck} step={start}", flush=True)
     if not a.no_compile:
@@ -391,17 +419,23 @@ def main() -> None:
             return False
         flag = torch.zeros(1, device=dev)
         if rank == 0:
-            flag[0] = float(primula_schedule.seconds_until_blackout() < a.blackout_margin + 2 * step_seconds)
+            ahead = a.blackout_margin + 2 * step_seconds + extra_seconds  # extra: the slowest eval + save so far
+            flag[0] = float(primula_schedule.seconds_until_blackout() < ahead)
         dist.broadcast(flag, 0)
         return bool(flag.item())
 
     step_seconds = 0.0
+    extra_seconds = 0.0
+    skipped = 0
     steps_this_run = 0
     for step in range(start, a.total_steps):
         if maybe_pause(step, step_seconds):
             if rank == 0:
-                save_ckpt(a.out, step, model, opt, a.keep)
-                (a.out / "PAUSED").write_text(dt.datetime.now(primula_schedule.TZ).isoformat())
+                save_ckpt(a.out, step, model, opt, a.keep, run)
+                resume = primula_schedule.next_resume_time()
+                (a.out / "PAUSED").write_text(json.dumps({
+                    "paused_at": dt.datetime.now(primula_schedule.TZ).isoformat(),
+                    "resume_after": resume.isoformat() if resume else None, "step": step}))
                 print(f"[pause] blackout ahead, saved step={step}", flush=True)
             dist.barrier()
             break
@@ -436,7 +470,18 @@ def main() -> None:
         before = {n: q.detach().clone() for n, q in model.named_parameters()} if monitor else None
         mstats = model_stats(model) if monitor else None
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip if a.clip > 0 else float("inf"))
-        opt.step()
+        # grads are all-reduced, so every rank sees the same norm and takes the same branch
+        finite = bool(torch.isfinite(gnorm).item()) and float(n_tok.item()) > 0
+        if finite:
+            opt.step()
+        else:
+            skipped += 1
+            if rank == 0:
+                print(json.dumps({"step": step + 1, "skipped_update": True, "grad_norm": float(gnorm),
+                                  "n_tok": float(n_tok.item()), "skipped_total": skipped}), flush=True)
+                log.write(json.dumps({"step": step + 1, "skipped_update": True, "grad_norm": float(gnorm)}) + "\n")
+            if skipped > 10:
+                raise SystemExit("[train] more than 10 non-finite updates; stopping")
         opt.zero_grad(set_to_none=True)
         for v in sub_loss.values():
             dist.all_reduce(v)
@@ -459,7 +504,8 @@ def main() -> None:
             mon.write(json.dumps({"step": step + 1, "model": mstats, "update": update_stats(model, before)}) + "\n")
             mon.flush()
             del before
-        if (step + 1) % a.eval_every == 0 and val:
+        t_extra = time.perf_counter()
+        if ((step + 1) % a.eval_every == 0 or step + 1 == a.total_steps) and val:
             res = evaluate(model, val, eval_loops, a.seed, dev) if rank == 0 else None
             if rank == 0:
                 log.write(json.dumps({"step": step + 1, "eval": res}) + "\n")
@@ -468,8 +514,9 @@ def main() -> None:
             dist.barrier()
         if (step + 1) % a.save_every == 0 or step + 1 == a.total_steps:
             if rank == 0:
-                save_ckpt(a.out, step + 1, model, opt, a.keep)
+                save_ckpt(a.out, step + 1, model, opt, a.keep, run)
             dist.barrier()
+        extra_seconds = max(extra_seconds, time.perf_counter() - t_extra)
         if a.max_steps_this_run and steps_this_run >= a.max_steps_this_run:
             break
     else:

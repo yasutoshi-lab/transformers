@@ -123,6 +123,28 @@ def test_init_corolla_equals_mean():
         torch.testing.assert_close(g(x, num_loops=R).logits, g(x, num_loops=R, zero_corolla_diff=True).logits)
 
 
+def test_init_by_name_aligns_arms():
+    """G (corolla) と H (mean) を別々に作っても、名前で初期化すれば共通パラメータが一致する（Codex high-3）。"""
+    torch.manual_seed(0)
+    g = PrimulaForCausalLM(tiny_config(readout="corolla")).eval()
+    torch.manual_seed(123)
+    h = PrimulaForCausalLM(tiny_config(readout="mean")).eval()
+    g.init_weights_by_name(7)
+    h.init_weights_by_name(7)
+    sg, sh = g.state_dict(), h.state_dict()
+    assert set(sg) - set(sh) == {"model.readout.w_d.weight"}
+    for k in sh:
+        torch.testing.assert_close(sg[k], sh[k], rtol=0, atol=0)
+    assert torch.count_nonzero(sg["model.readout.w_d.weight"]) == 0
+    x = torch.randint(0, 61, (2, 9))
+    for R in (2, 3, 4):
+        torch.testing.assert_close(g(x, num_loops=R).logits, h(x, num_loops=R).logits)
+    g2 = PrimulaForCausalLM(tiny_config(readout="corolla"))
+    g2.init_weights_by_name(8)
+    assert not torch.equal(g2.state_dict()["model.embed_tokens.weight"], sg["model.embed_tokens.weight"])
+    assert g.lm_head.weight.data_ptr() == g.model.embed_tokens.weight.data_ptr()
+
+
 def test_init_types_are_same_function():
     torch.manual_seed(0)
     c = PrimulaForCausalLM(tiny_config(**ARMS["C"])).eval()

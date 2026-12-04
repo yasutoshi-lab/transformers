@@ -18,7 +18,9 @@
 それ以降は終日学習してよい。時刻は Asia/Tokyo。
 
 Usage (from the launcher):
-    python primula_schedule.py wait     # 停止枠の中なら、枠が明けるまでの秒数を出力（外なら 0）
+    python primula_schedule.py wait [--margin S] [--paused FILE]
+        # 起動してよいまでの秒数を出力（今すぐ起動してよければ 0）。停止枠の中、または停止枠の開始まで
+        # S 秒未満なら、その枠が明けるまで待つ。FILE（trainer の PAUSED）に resume_after があれば、その時刻まで待つ
     python primula_schedule.py status
 """
 
@@ -71,12 +73,60 @@ def seconds_until_blackout(now: dt.datetime | None = None) -> float:
     return float("inf")
 
 
+def next_resume_time(now: dt.datetime | None = None) -> dt.datetime | None:
+    """End of the blackout window that is current or comes next (None when none remains).
+
+    いまの停止枠、まだ入っていなければ次の停止枠が明ける時刻。PAUSED に書いて launcher が待つ時刻に使う。
+    """
+    now = (now or dt.datetime.now(TZ)).astimezone(TZ)
+    until = seconds_until_blackout(now)
+    if until == float("inf"):
+        return None
+    start = now + dt.timedelta(seconds=until)
+    return start + dt.timedelta(seconds=seconds_until_allowed(start + dt.timedelta(seconds=1)) + 1)
+
+
+def seconds_until_startable(margin: float, paused: str | None = None, now: dt.datetime | None = None) -> float:
+    """Seconds the launcher must wait before starting the trainer (0 = start now).
+
+    launcher が trainer を起動してよいまでの秒数。停止枠の中か、停止枠の開始まで `margin` 秒未満なら枠明けまで。
+    `paused`（trainer の PAUSED ファイル）に `resume_after` があれば、その時刻までも待つ。
+
+    Args:
+        margin (float): Do not start when the next blackout begins within this many seconds.
+        paused (str | None): Path of the trainer's PAUSED file, if any.
+        now (datetime | None): Current time (tests).
+
+    Returns:
+        float: Seconds to wait.
+    """
+    import json
+    import os
+
+    now = (now or dt.datetime.now(TZ)).astimezone(TZ)
+    wait = 0.0
+    if in_blackout(now) or seconds_until_blackout(now) < margin:
+        end = next_resume_time(now)
+        wait = (end - now).total_seconds() if end is not None else 0.0
+    if paused and os.path.exists(paused):
+        try:
+            ra = json.load(open(paused)).get("resume_after")
+        except (ValueError, AttributeError):
+            ra = None
+        if ra:
+            wait = max(wait, (dt.datetime.fromisoformat(ra) - now).total_seconds())
+    return max(wait, 0.0)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["wait", "status"])
+    p.add_argument("--margin", type=float, default=0.0)
+    p.add_argument("--paused", default=None)
     args = p.parse_args()
     if args.cmd == "wait":
-        print(int(seconds_until_allowed()) + (1 if in_blackout() else 0))
+        w = seconds_until_startable(args.margin, args.paused)
+        print(int(w) + (1 if w > 0 else 0))
     else:
         print(f"in_blackout={in_blackout()} until_allowed={seconds_until_allowed():.0f}s "
               f"until_blackout={seconds_until_blackout():.0f}s")
