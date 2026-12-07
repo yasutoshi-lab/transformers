@@ -27,8 +27,19 @@
 * §5.1 の監視（`--monitor-every`）: テンソルごとの「fp32 の原本で値が変わらなかった要素の割合」・更新量の分位点・
   bf16 で値が変わった要素の割合・ゼロ中心 norm の実効倍率が 1 から動いた割合、型ごとの勾配ノルム、入力注入の係数、
   Corolla の W_d / W_m のノルム比
+* §6.2 の監視（`--loop-stats-every`）: 検証の 1 窓で、ループごとの状態と K/V の差（隣接・同じ型どうし）と、
+  ループごとの状態・K・V の初期状態への感度を記録する（`loop_stats.jsonl`）。Corolla の差分の寄与は
+  `eval_corolla.py` で測る
 * 停止枠（`primula_schedule.py`）: 停止枠の `--blackout-margin` 秒前になったら checkpoint を保存して終了コード 0 で
   抜け、`out/PAUSED` を置く。再開は launcher（`run_primula.sh`）が行う
+* FP8（設計書 §5.2）: `--fp8 tensor|mx` で Rosette・Scape・Corolla の q/k/v/o・gate/up/down を FP8 で計算する。
+  分岐比較は `--init-from <本線の checkpoint> --stop-at-step <終点>` で、本線と同じ step・同じサンプル・同じ R の
+  系列から別の出力先で回す。監視の step では、量子化の 0 への潰れと飽和の割合をループ・型ごとに記録する
+* checkpoint: `--save-every` step ごとに保存し、新しい `--keep` 世代だけを残す。`--milestones` の step と
+  `--milestone-every` の倍数の step は、`out/milestones/` にハードリンクで退避する（世代の削除で消えない）。
+  保存の前に書きかけを消してディスクの空きを確かめ、足りなければ全 rank で異常終了する。再開時は rank 0 が
+  新しい checkpoint から順に（世代が尽きたら milestone も）検証して読み、使えないものは `out/quarantine/` に移す。
+  全 rank は rank 0 が選んだファイルを読む。1 つの出力先に書く trainer は 1 つだけ（`.writer.lock`）
 
 Usage:
     torchrun --nproc_per_node 2 train_primula.py --model-config configs/primula-2b.json \
@@ -38,10 +49,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -56,10 +71,12 @@ import primula_schedule  # noqa: E402
 
 from transformers import PrimulaConfig, PrimulaForCausalLM  # noqa: E402
 from transformers.models.primula.modeling_primula import (  # noqa: E402
+    FP8_MONITOR,
     PrimulaAttention,
     PrimulaGatedNorm,
     PrimulaInjection,
     PrimulaRMSNorm,
+    convert_to_fp8,
     make_loop_seed,
     sample_num_loops,
 )
@@ -205,11 +222,17 @@ _ZC_SUFFIXES = ("norm.weight", "q_norm.weight", "k_norm.weight")
 
 
 @torch.no_grad()
+def snapshot(model) -> dict[str, torch.Tensor]:
+    """CPU copy of all parameters (Codex M8: no second full copy on the GPU)."""
+    return {n: q.detach().to("cpu", copy=True) for n, q in model.named_parameters()}
+
+
+@torch.no_grad()
 def update_stats(model, before: dict[str, torch.Tensor], sample: int = 1 << 20) -> dict:
-    """Per-tensor statistics of the optimizer update that just happened."""
+    """Per-tensor statistics of the optimizer update that just happened (`before` lives on the CPU)."""
     out = {}
     for n, p in model.named_parameters():
-        prev = before[n]
+        prev = before[n].to(p.device, non_blocking=True)
         d = (p - prev).flatten()
         row = {
             "unchanged_fp32": float((d == 0).float().mean()),
@@ -223,7 +246,102 @@ def update_stats(model, before: dict[str, torch.Tensor], sample: int = 1 << 20) 
         if n.endswith(_ZC_SUFFIXES):
             row["scale_moved_bf16"] = float(((1 + p).bfloat16() != 1).float().mean())
         out[n] = row
+        del prev, d, ad
     return out
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))
+
+
+@torch.no_grad()
+def loop_stats(model, ids: torch.Tensor, pos: torch.Tensor, seed: int, loops: int = 4) -> dict:
+    """Design §6.2 on one window: state / K/V differences between loops and the sensitivity to h_0 per loop.
+
+    ループ r の計算は R によらない（R は最後の読み出しだけを変える）ので、R = loops + 1 で前向きに通し、
+    ループ 1..loops の状態と、各ループが次のループに渡す K/V を得る。K/V の差は層ごとに相対ノルムを取り、
+    層の平均と最大を記録する。`kv_same/r` はループ r と r-2（同じ型）の差で、R = loops の終端共有で
+    置き換わる K/V（pin はループ 1 と 3、thrum はループ 2 と 4）の差にあたる。
+
+    Args:
+        model: The unwrapped PrimulaForCausalLM.
+        ids, pos: `(1, T)` input ids and position ids on the device.
+        seed (int): Initial-state seed.
+        loops (int): Largest loop index to examine.
+
+    Returns:
+        dict: Relative differences (empty when the model has no loop K/V).
+    """
+    was = model.training
+    model.eval()
+    res = {}
+    try:
+        outs = []
+        for sd in (seed, seed + 1):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                o = model.model(ids, position_ids=pos, num_loops=loops + 1, loop_seed=sd, output_loop_states=True)
+            outs.append((o.loop_states[:loops], o.loop_kvs[:loops]))
+        states, kvs = outs[0]
+        for r in range(2, loops + 1):
+            res[f"state_adj/{r}"] = _rel(states[r - 1], states[r - 2])
+        for r in range(3, loops + 1):
+            res[f"state_same/{r}"] = _rel(states[r - 1], states[r - 3])
+            if kvs[r - 1] is not None and kvs[r - 3] is not None:
+                for j, kn in ((0, "k"), (1, "v")):
+                    d = [_rel(a[j], b[j]) for a, b in zip(kvs[r - 1], kvs[r - 3])]
+                    res[f"{kn}_same/{r}/mean"] = sum(d) / len(d)
+                    res[f"{kn}_same/{r}/max"] = max(d)
+        states2, kvs2 = outs[1]
+        for r in range(1, loops + 1):  # §6.2: does the h_0 dependence of state / K / V shrink with the loop?
+            res[f"h0_sens/state/{r}"] = _rel(states2[r - 1], states[r - 1])
+            if kvs[r - 1] is not None:
+                for j, kn in ((0, "k"), (1, "v")):
+                    d = [_rel(a[j], b[j]) for a, b in zip(kvs2[r - 1], kvs[r - 1])]
+                    res[f"h0_sens/{kn}/{r}/mean"] = sum(d) / len(d)
+    finally:
+        model.train(was)
+    return res
+
+
+@contextlib.contextmanager
+def eager_modules(model):
+    """Run the modules compiled with `nn.Module.compile` eagerly inside the block (FP8 monitor micro-step).
+
+    `torch.compiler.set_stance("force_eager")` だと明示的に compile した FlexAttention まで eager（密な計算）に
+    なるので、モジュール単位の compile だけを外す。
+    """
+    saved = [(m, m._compiled_call_impl) for m in model.modules() if getattr(m, "_compiled_call_impl", None) is not None]
+    for m, _ in saved:
+        m._compiled_call_impl = None
+    try:
+        yield
+    finally:
+        for m, impl in saved:
+            m._compiled_call_impl = impl
+
+
+def repair_jsonl(path: Path) -> None:
+    """Terminate a line cut by a crash, so that the next row does not get glued to it."""
+    if path.exists() and path.stat().st_size:
+        with open(path, "rb+") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+
+
+def read_timing(out: Path) -> dict:
+    try:
+        return json.loads((out / "timing.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_timing(out: Path, t: dict) -> None:
+    """Slowest step / monitor + eval + save so far, kept outside the checkpoint (a pause or kill right after a
+    save would otherwise lose the newest maximum)."""
+    tmp = out / ".timing.json.tmp"
+    tmp.write_text(json.dumps(t))
+    os.replace(tmp, out / "timing.json")
 
 
 @torch.no_grad()
@@ -273,43 +391,276 @@ def evaluate(model, val: dict, loops: list[int], seed: int, dev) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _step_of(d: Path) -> int:
+    return int(d.name.split("-")[1])
+
+
+def ckpts(out: Path) -> list[Path]:
+    """`state.pt` of the rolling checkpoints, oldest first."""
+    return sorted(out.glob("ckpt-*/state.pt"), key=lambda p: _step_of(p.parent))
+
+
 def latest_ckpt(out: Path) -> Path | None:
-    c = sorted(out.glob("ckpt-*/state.pt"), key=lambda p: int(p.parent.name.split("-")[1]))
+    c = ckpts(out)
     return c[-1] if c else None
 
 
+def candidates(out: Path) -> list[Path]:
+    """Every checkpoint of the run, newest step first (rolling before the milestone of the same step)."""
+    c = list(out.glob("ckpt-*/state.pt")) + list((out / "milestones").glob("ckpt-*/state.pt"))
+    return sorted(c, key=lambda p: (_step_of(p.parent), p.parent.parent == out), reverse=True)
+
+
+def _fsync_dir(d: Path) -> None:
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def quarantine(ck: Path, log=print) -> None:
+    """Move a bad checkpoint directory to `out/quarantine/` so that its step can be saved again."""
+    d = ck.parent
+    out = d.parent.parent if d.parent.name == "milestones" else d.parent
+    q = out / "quarantine"
+    q.mkdir(exist_ok=True)
+    dst = q / f"{d.parent.name}-{d.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    d.rename(dst)
+    log(f"[resume] moved {d} to {dst}")
+
+
+class CorruptCheckpoint(Exception):
+    """The file itself is broken (truncated archive, missing keys, wrong step, malformed optimizer state)."""
+
+
+def read_ckpt(ck: Path, apply=None) -> dict:
+    """Load `ck`, check it and hand it to `apply` (which validates and loads model / optimizer).
+
+    ファイルそのものの破損（読めないアーカイブ・キーの欠け・step の不一致・optimizer の状態の形の不正）だけを
+    CorruptCheckpoint にする。権限・I/O・メモリ不足と、設定の不一致（apply が出す SystemExit など）はそのまま上げる。
+
+    Raises:
+        CorruptCheckpoint: If the file is broken.
+        OSError, MemoryError, SystemExit, RuntimeError: Transient or setting problems (the file is not moved).
+    """
+    try:
+        st = torch.load(ck, map_location="cpu", weights_only=False)  # CPU: no GPU copy left behind
+    except (OSError, MemoryError):
+        raise
+    except Exception as e:  # truncated zip, unpickling error, ...
+        raise CorruptCheckpoint(f"{type(e).__name__}: {e}") from e
+    if not isinstance(st, dict):
+        raise CorruptCheckpoint("not a dict")
+    missing = [k for k in ("step", "model", "opt") if k not in st]
+    if missing:
+        raise CorruptCheckpoint(f"missing {missing}")
+    if ck.parent.name.startswith("ckpt-") and int(st["step"]) != _step_of(ck.parent):
+        raise CorruptCheckpoint(f"step {st['step']} != directory step {_step_of(ck.parent)}")
+    if apply is not None:
+        apply(st)
+    return st
+
+
+def check_opt_state(sd: dict, opt, betas: tuple[float, float]) -> None:
+    """Validate a saved AdamW state against `opt` before loading it (CPU only).
+
+    Raises:
+        CorruptCheckpoint: If a parameter's state lacks `step` / `exp_avg` / `exp_avg_sq` or has the wrong shape.
+        SystemExit: If the saved betas differ from this run's.
+    """
+    try:
+        groups, state = sd["param_groups"], sd["state"]
+        params = [q for g in opt.param_groups for q in g["params"]]
+        ids = [i for g in groups for i in g["params"]]
+        if len(ids) != len(params):
+            raise CorruptCheckpoint(f"{len(ids)} parameters in the optimizer state, {len(params)} in the model")
+        for g in groups:
+            if tuple(float(b) for b in g["betas"]) != tuple(float(b) for b in betas):
+                raise SystemExit(f"[resume] optimizer betas {tuple(g['betas'])} != {betas}")
+        for i, q in zip(ids, params):
+            if i not in state:  # legitimately empty only before the first update
+                continue
+            s = state[i]
+            for k in ("step", "exp_avg", "exp_avg_sq"):
+                if k not in s:
+                    raise CorruptCheckpoint(f"optimizer state of param {i} lacks {k}")
+            if s["exp_avg"].shape != q.shape or s["exp_avg_sq"].shape != q.shape:
+                raise CorruptCheckpoint(f"optimizer state of param {i} has shape {tuple(s['exp_avg'].shape)}")
+        if state and len(state) != len(ids):
+            raise CorruptCheckpoint(f"optimizer state for {len(state)} of {len(ids)} parameters")
+    except (KeyError, TypeError, AttributeError) as e:
+        raise CorruptCheckpoint(f"malformed optimizer state: {e}") from e
+
+
+def load_latest(out: Path, apply=None, log=print, quarantine_bad: bool = False):
+    """Load the newest valid checkpoint: rolling ones first, then the milestones.
+
+    読めない・キーが欠けている・step が合わない・モデルや optimizer に読み込めない checkpoint は飛ばし、
+    `quarantine_bad` なら `out/quarantine/` に移す（同じ step を保存し直せるように）。I/O・権限・メモリ不足・
+    設定の不一致では動かさずに止める。checkpoint が 1 つもなく、過去に保存したこともなければ `(None, None)`。
+    あるのに 1 つも使えないとき・過去に保存したのに 1 つも残っていないときは SystemExit（step 0 や
+    `--init-from` に黙って戻らない）。
+
+    Raises:
+        SystemExit: If checkpoints exist but none is usable.
+    """
+    cands = candidates(out)
+    for ck in cands:
+        try:
+            return ck, read_ckpt(ck, apply)
+        except CorruptCheckpoint as e:  # only a broken file is skipped / moved; other errors stop the run
+            log(f"[resume] {ck} is broken: {e}; trying an older checkpoint")
+            if quarantine_bad:
+                quarantine(ck, log)
+    if cands:
+        raise SystemExit(f"[resume] none of the {len(cands)} checkpoints under {out} is usable")
+    if (out / ".has_ckpt").exists():
+        raise SystemExit(f"[resume] {out} has saved checkpoints before but none is left (see quarantine/); "
+                         "not starting from scratch")
+    return None, None
+
+
 RUN_KEYS = ("data", "ratios", "seq_len", "global_batch", "total_steps", "lr", "warmup_steps", "schedule",
-            "decay_steps", "full_backprop_steps", "loop_choices", "loop_probs", "seed", "weight_decay", "clip")
+            "decay_steps", "full_backprop_steps", "loop_choices", "loop_probs", "seed", "weight_decay", "clip", "fp8",
+            "beta1", "beta2")
+BRANCH_KEYS = ("fp8",)  # may differ between a branch (--init-from) and the checkpoint it starts from
+# Value of a key that checkpoints written before the key existed implicitly had. Other missing keys are reported.
+LEGACY_DEFAULTS = {"fp8": "none", "beta1": "0.9", "beta2": "0.95"}
+
+
+def data_id(data: Path, ratios: dict) -> str:
+    """Hash of the train manifests, document lengths and token counts (a pack rebuilt under the same path)."""
+    h = hashlib.sha256()
+    for n in sorted(ratios):
+        d = data / n / "train"
+        h.update(n.encode())
+        h.update((d / "manifest.json").read_bytes())
+        for f in json.loads((d / "manifest.json").read_text())["files"]:
+            stem = Path(f["file"]).stem
+            h.update((d / f"{stem}.len").read_bytes())  # document boundaries
+            h.update(str((d / f"{stem}.tok").stat().st_size).encode())  # token count
+    return h.hexdigest()[:16]
+
+
+def signature_diff(saved: dict, run: dict, ignore=()) -> tuple[dict, list[str]]:
+    """`(differences, keys missing in the saved signature)` between a checkpoint's run signature and this run."""
+    diff, missing = {}, []
+    for k, v in run.items():
+        if k in ignore:
+            continue
+        if k not in saved:
+            if k in LEGACY_DEFAULTS:
+                if LEGACY_DEFAULTS[k] != v:
+                    diff[k] = (f"{LEGACY_DEFAULTS[k]} (implicit)", v)
+            else:
+                missing.append(k)
+        elif saved[k] != v:
+            diff[k] = (saved[k], v)
+    return diff, missing
+
+
+def fp8_summary(rows: list[dict]) -> dict:
+    """Mean underflow / saturation per (where, tensor kind) and the worst tensor of each."""
+    agg = {}
+    for r in rows:
+        k = f"{r['where']}/{r['kind']}"
+        a = agg.setdefault(k, {"n": 0, "underflow": 0.0, "saturated": 0.0, "max_underflow": 0.0, "max_saturated": 0.0})
+        a["n"] += 1
+        a["underflow"] += r["underflow"]
+        a["saturated"] += r["saturated"]
+        a["max_underflow"] = max(a["max_underflow"], r["underflow"])
+        a["max_saturated"] = max(a["max_saturated"], r["saturated"])
+    for a in agg.values():
+        a["underflow"] /= a["n"]
+        a["saturated"] /= a["n"]
+    return agg
 
 
 def run_signature(a, world: int, model) -> dict:
     """Settings that must not change across a resume (sample order, R / h0 draws, schedule, model)."""
     sig = {k: str(getattr(a, k)) for k in RUN_KEYS}
     sig["world"] = world
+    sig["data_id"] = data_id(a.data, json.loads(a.ratios))
     cfg = {k: v for k, v in model.config.to_diff_dict().items() if k not in ("transformers_version", "_name_or_path")}
     sig["model"] = json.dumps(cfg, sort_keys=True, default=str)
     return sig
 
 
-def save_ckpt(out: Path, step: int, model, opt, keep: int, run: dict | None = None) -> None:
-    d = out / f"ckpt-{step:07d}"
-    if (d / "state.pt").exists():  # same step already saved (e.g. pause right after a periodic save)
-        return
-    tmp = out / f".tmp-ckpt-{step:07d}"
-    tmp.mkdir(parents=True, exist_ok=True)
-    torch.save({"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "run": run}, tmp / "state.pt")
-    model.config.save_pretrained(tmp)
-    if d.exists():  # leftover without state.pt
-        import shutil
+def is_milestone(step: int, milestones: set[int], every: int) -> bool:
+    return step in milestones or (every > 0 and step > 0 and step % every == 0)
 
-        shutil.rmtree(d)
-    tmp.rename(d)
-    olds = sorted(out.glob("ckpt-*"), key=lambda p: int(p.name.split("-")[1]))
-    for o in olds[:-keep]:
-        if int(o.name.split("-")[1]) % 5000 == 0:  # keep milestones
+
+def archive_milestones(out: Path, is_ms) -> None:
+    """Hard-link every rolling checkpoint whose step is a milestone into `out/milestones/` (idempotent).
+
+    保存の直後に落ちて退避が抜けた分も、次の保存か起動のときに退避する。世代の削除はこの後に行う。
+    """
+    for ck in ckpts(out):
+        d = ck.parent
+        if not is_ms(_step_of(d)):
             continue
-        import shutil
+        m = out / "milestones" / d.name
+        if (m / "state.pt").exists() and (m / "state.pt").samefile(ck):
+            continue
+        new_dir = not (out / "milestones").exists()
+        mt = out / "milestones" / f".tmp-{d.name}"
+        if mt.exists():
+            shutil.rmtree(mt)
+        mt.mkdir(parents=True)
+        for f in d.iterdir():
+            os.link(f, mt / f.name)
+        _fsync_dir(mt)
+        if m.exists():  # leftover without state.pt, or another file than the rolling one (re-saved step)
+            shutil.rmtree(m)
+        mt.rename(m)
+        _fsync_dir(m.parent)
+        if new_dir:
+            _fsync_dir(out)
 
+
+def clean_tmp(out: Path) -> None:
+    """Remove half-written checkpoints of an interrupted save."""
+    for t in list(out.glob(".tmp-ckpt-*")) + list((out / "milestones").glob(".tmp-*")):
+        shutil.rmtree(t, ignore_errors=True)
+
+
+def save_ckpt(out: Path, step: int, model, opt, keep: int, run: dict | None = None, extra: dict | None = None,
+              milestone: bool = False, need_bytes: int = 0, is_ms=None) -> None:
+    """Save `ckpt-<step>` atomically, archive milestones, then drop old rolling ones.
+
+    同じ step の checkpoint が既にあれば保存し直さない（再開時に検証済みのもの。壊れていたものは quarantine に
+    移してある）。書きかけの一時ディレクトリは先に消し、空きが `need_bytes` 未満なら保存せずに止める。
+    書き込みに失敗したら一時ディレクトリを消して止める。milestone（この step が `milestone` か、`is_ms` に
+    当たる既存の世代）はハードリンクで `milestones/` に退避し、退避を終えてから世代を削除する。
+
+    Raises:
+        SystemExit: When the disk does not have `need_bytes` free or writing fails.
+    """
+    d = out / f"ckpt-{step:07d}"
+    clean_tmp(out)
+    if not (d / "state.pt").exists():
+        free = shutil.disk_usage(out).free
+        if need_bytes and free < need_bytes:
+            raise SystemExit(f"[ckpt] only {free / 2**30:.1f} GiB free, need {need_bytes / 2**30:.1f} GiB; not saving")
+        tmp = out / f".tmp-ckpt-{step:07d}"
+        try:
+            tmp.mkdir(parents=True)
+            torch.save({"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "run": run,
+                        "extra": extra or {}}, tmp / "state.pt")
+            model.config.save_pretrained(tmp)
+            os.sync()
+        except BaseException as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise SystemExit(f"[ckpt] saving step {step} failed: {type(e).__name__}: {e}") from e
+        if d.exists():  # leftover without state.pt
+            shutil.rmtree(d)
+        tmp.rename(d)
+        _fsync_dir(out)
+        (out / ".has_ckpt").touch()
+    archive_milestones(out, lambda s: (milestone and s == step) or (is_ms is not None and is_ms(s)))
+    rolling = sorted(out.glob("ckpt-*"), key=_step_of)
+    for o in rolling[:-keep] if keep > 0 else []:
         shutil.rmtree(o)
 
 
@@ -339,8 +690,12 @@ def main() -> None:
     p.add_argument("--loop-choices", default="2,3,4")
     p.add_argument("--loop-probs", default="0.60,0.25,0.15")
     p.add_argument("--seed", type=int, default=20261204)
-    p.add_argument("--save-every", type=int, default=500)
-    p.add_argument("--keep", type=int, default=3)
+    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--keep", type=int, default=8, help="rolling checkpoints to keep, 1..9 (milestones are separate)")
+    p.add_argument("--milestones", default="2000,3000,3500",
+                   help="steps archived under out/milestones (e.g. the end of full backprop, the FP8 branch point)")
+    p.add_argument("--milestone-every", type=int, default=10000)
+    p.add_argument("--loop-stats-every", type=int, default=100, help="design §6.2 loop / K/V statistics (0 = off)")
     p.add_argument("--eval-every", type=int, default=2000)
     p.add_argument("--eval-loops", default="2,3,4")
     p.add_argument("--val-windows", type=int, default=32)
@@ -348,9 +703,19 @@ def main() -> None:
     p.add_argument("--log-every", type=int, default=1)
     p.add_argument("--blackout", type=int, default=1, help="obey the ws3/ws1 blackout windows")
     p.add_argument("--blackout-margin", type=float, default=600.0)
+    p.add_argument("--first-step-seconds", type=float, default=600.0,
+                   help="pause budget for the first step of a run (compile + step) before a step was timed")
+    p.add_argument("--min-extra-seconds", type=float, default=600.0,
+                   help="pause budget for monitor + eval + save before they were timed")
     p.add_argument("--max-steps-this-run", type=int, default=0, help="stop after this many steps (smoke)")
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--fp8", choices=["none", "tensor", "mx"], default="none", help="design §5.2")
+    p.add_argument("--init-from", type=Path, default=None,
+                   help="state.pt to start from when --out has no checkpoint (FP8 branch)")
+    p.add_argument("--stop-at-step", type=int, default=0, help="finish (DONE) after this step (branch end)")
     a = p.parse_args()
+    if not 1 <= a.keep <= 9:
+        p.error("--keep must be 1..9 (fewer than 10 rolling checkpoints)")
 
     dist.init_process_group("nccl", timeout=dt.timedelta(minutes=30))
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -361,7 +726,27 @@ def main() -> None:
         raise SystemExit("global batch must be divisible by world size")
     accum = a.global_batch // world
     a.out.mkdir(parents=True, exist_ok=True)
-    (a.out / "PAUSED").unlink(missing_ok=True) if rank == 0 else None
+
+    def agree(ok: bool, msg: str) -> None:
+        """Stop every rank together when any rank failed (a lone SystemExit would leave the others in a collective)."""
+        t = torch.tensor([0 if ok else 1], device=dev)
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+        if int(t):
+            raise SystemExit(msg)
+
+    lock = None
+    if rank == 0:  # one writer per output directory (rank 0 writes every checkpoint)
+        lock = open(a.out / ".writer.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+    agree(rank != 0 or locked, f"[train] another trainer is writing {a.out}")
+    if rank == 0:
+        (a.out / "PAUSED").unlink(missing_ok=True)
+        for f in ("train.jsonl", "monitor.jsonl", "loop_stats.jsonl"):
+            repair_jsonl(a.out / f)
     log = open(a.out / "train.jsonl", "a") if rank == 0 else None
     mon = open(a.out / "monitor.jsonl", "a") if rank == 0 else None
 
@@ -383,29 +768,75 @@ def main() -> None:
     cfg.attn_backend = "flex"
     torch.manual_seed(a.seed)
     model = PrimulaForCausalLM(cfg)
-    # 名前ごとの乱数で初期化し、構成の違うアーム（例: G と H）でも共通パラメータの初期値をそろえる
+    # 名前ごとの乱数で初期化し、構成の違うモデル（例: G と H）でも共通パラメータの初期値をそろえる
     model.init_weights_by_name(a.seed)
     model = model.to(dev)
+    if a.fp8 != "none":
+        convert_to_fp8(model, a.fp8)
     opt = torch.optim.AdamW(param_groups(model, a.weight_decay), lr=a.lr, betas=(a.beta1, a.beta2), fused=True)
     run = run_signature(a, world, model)
     start = 0
-    ck = latest_ckpt(a.out)
-    if ck is not None:
-        st = torch.load(ck, map_location="cpu", weights_only=False)  # CPU: do not leave a GPU copy behind
+    extra = {}
+    say = (lambda m: print(m, flush=True)) if rank == 0 else (lambda m: None)
+    milestones = {int(x) for x in a.milestones.split(",") if x.strip()}
+
+    def is_ms(step: int) -> bool:
+        return is_milestone(step, milestones, a.milestone_every)
+
+    def apply(st: dict) -> None:
         saved = st.get("run")
         if saved is None:
-            if rank == 0:
-                print("[resume] checkpoint has no run signature; skipping the consistency check", flush=True)
+            say("[resume] checkpoint has no run signature; skipping the consistency check")
         else:
-            diff = {k: (saved.get(k), v) for k, v in run.items() if saved.get(k) != v}
+            diff, missing = signature_diff(saved, run, BRANCH_KEYS if branching else ())
+            if missing:
+                say(f"[resume] checkpoint signature lacks {missing}; not checked")
             if diff:
-                raise SystemExit(f"[resume] settings differ from {ck}: {diff}")
+                raise SystemExit(f"[resume] settings differ: {diff}")  # not a damaged file: stop, do not fall back
+        check_opt_state(st["opt"], opt, (a.beta1, a.beta2))
         model.load_state_dict(st["model"])
         opt.load_state_dict(st["opt"])
+
+    # rank 0 picks the checkpoint (moving damaged ones aside) and every rank loads exactly that file
+    branching = False
+    ck, st, err = None, None, ""
+    if rank == 0:
+        try:
+            clean_tmp(a.out)
+            ck, st = load_latest(a.out, apply, log=say, quarantine_bad=True)
+            if ck is None and a.init_from is not None:  # a new branch: only when the run has no checkpoint at all
+                branching = True
+                ck, st = a.init_from, read_ckpt(a.init_from, apply) if a.init_from.exists() else None
+                if st is None:
+                    raise SystemExit(f"[branch] {a.init_from} does not exist")
+            if ck is not None:  # finish an archive that a crash between save and archive left undone
+                archive_milestones(a.out, is_ms)
+        except (SystemExit, Exception) as e:
+            err = str(e) or repr(e)
+    agree(not err, err or "[resume] rank 0 failed to load")
+    obj = [str(ck) if ck is not None else "", branching]
+    dist.broadcast_object_list(obj, 0)
+    ck, branching = (Path(obj[0]) if obj[0] else None), obj[1]
+    if rank != 0 and ck is not None:
+        try:
+            st = read_ckpt(ck, apply)
+        except BaseException as e:
+            err = f"[resume] rank {rank} cannot load {ck}: {type(e).__name__}: {e}"
+    agree(not err, err or f"[resume] another rank cannot load {ck}")
+    if ck is not None:
         start = st["step"]
+        extra = st.get("extra", {})
         del st
-        if rank == 0:
-            print(f"[resume] {ck} step={start}", flush=True)
+        say(f"[{'branch' if branching else 'resume'}] {ck} step={start}")
+    # every rank must resume from the same step (a rank could have read an older file if the newest was damaged)
+    st_t = torch.tensor([start], device=dev, dtype=torch.int64)
+    lo, hi = st_t.clone(), st_t.clone()
+    dist.all_reduce(lo, op=dist.ReduceOp.MIN)
+    dist.all_reduce(hi, op=dist.ReduceOp.MAX)
+    if int(lo) != int(hi):
+        raise SystemExit(f"[resume] ranks resumed from different steps ({int(lo)}..{int(hi)})")
+    nparams = sum(q.numel() for q in model.parameters())
+    need_bytes = int(nparams * 4 * 3 * 1.25)  # fp32 weights + 2 AdamW moments, with a margin
     if not a.no_compile:
         model.model.compile_blocks()
     ddp = DDP(model, device_ids=[local], gradient_as_bucket_view=True)
@@ -415,27 +846,62 @@ def main() -> None:
                           "windows": {n: d.num_windows for n, d in train.items()}}), flush=True)
 
     def maybe_pause(step: int, step_seconds: float) -> bool:
+        """True when the next step plus the slowest monitor / eval / save might run into the blackout.
+
+        まだ step を測っていない最初の step（コンパイルを含む）は `--first-step-seconds`、監視・評価・保存は
+        測った最大値と `--min-extra-seconds` の大きい方を見込む。
+        """
         if not a.blackout:
             return False
         flag = torch.zeros(1, device=dev)
         if rank == 0:
-            ahead = a.blackout_margin + 2 * step_seconds + extra_seconds  # extra: the slowest eval + save so far
+            step_est = max(step_seconds, step_seconds_max, a.first_step_seconds if steps_this_run == 0 else 0.0)
+            ahead = a.blackout_margin + 2 * step_est + max(extra_seconds, a.min_extra_seconds)
             flag[0] = float(primula_schedule.seconds_until_blackout() < ahead)
         dist.broadcast(flag, 0)
         return bool(flag.item())
 
+    def save_all(step: int, ms: bool) -> None:
+        """Rank 0 saves; every rank stops together if the save failed (disk full, I/O error)."""
+        err = ""
+        if rank == 0:
+            try:
+                save_ckpt(a.out, step, model, opt, a.keep, run, ckpt_extra(), ms, need_bytes, is_ms)
+            except (SystemExit, Exception) as e:  # also archive / rotation errors: never leave rank 1 waiting
+                err = str(e) or repr(e)
+                print(err, flush=True)
+        agree(not err, err or f"[ckpt] rank 0 failed to save step {step}")
+
+    end_step = min(a.total_steps, a.stop_at_step) if a.stop_at_step else a.total_steps
     step_seconds = 0.0
-    extra_seconds = 0.0
-    skipped = 0
+    timing = read_timing(a.out) if rank == 0 else {}
+    # slowest step / monitor + eval + save seen so far (pause margin)
+    step_seconds_max = max(float(extra.get("step_seconds_max", 0.0)), float(timing.get("step_seconds_max", 0.0)))
+    extra_seconds = max(float(extra.get("extra_seconds", 0.0)), float(timing.get("extra_seconds", 0.0)))
+    skipped = int(extra.get("skipped", 0))
     steps_this_run = 0
-    for step in range(start, a.total_steps):
+    loop_log = open(a.out / "loop_stats.jsonl", "a") if rank == 0 else None
+    stats_window = None
+    if rank == 0 and val:
+        ds = val[sorted(val)[0]]
+        stats_window = ds.window(0)
+
+    def ckpt_extra() -> dict:
+        return {"skipped": skipped, "extra_seconds": extra_seconds, "step_seconds_max": step_seconds_max}
+    for step in range(start, end_step):
         if maybe_pause(step, step_seconds):
+            resume = primula_schedule.next_resume_time() if rank == 0 else None  # fixed before the save
+            save_all(step, is_ms(step))
             if rank == 0:
-                save_ckpt(a.out, step, model, opt, a.keep, run)
-                resume = primula_schedule.next_resume_time()
-                (a.out / "PAUSED").write_text(json.dumps({
-                    "paused_at": dt.datetime.now(primula_schedule.TZ).isoformat(),
-                    "resume_after": resume.isoformat() if resume else None, "step": step}))
+                tmp = a.out / ".PAUSED.tmp"
+                with open(tmp, "w") as f:
+                    f.write(json.dumps({
+                        "paused_at": dt.datetime.now(primula_schedule.TZ).isoformat(),
+                        "resume_after": resume.isoformat() if resume else None, "step": step}))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, a.out / "PAUSED")
+                _fsync_dir(a.out)
                 print(f"[pause] blackout ahead, saved step={step}", flush=True)
             dist.barrier()
             break
@@ -455,19 +921,29 @@ def main() -> None:
         dist.all_reduce(n_tok)
         sub_loss = {n: torch.zeros(2, device=dev, dtype=torch.float64) for n in ratios}
         r_count = {r: 0 for r in choices}
+        monitor = a.monitor_every and (step % a.monitor_every == 0 or step == a.total_steps - 1) and rank == 0
         for micro, (name, ids, pos, seed, R) in enumerate(samples):
+            # FP8 monitor: micro 0 of a monitor step runs the compiled blocks (MLP, norms) eagerly: the statistics are
+            # Python-side and would split or re-specialise the compiled graphs. Flex attention stays compiled.
+            fp8_mon = bool(monitor and a.fp8 != "none" and micro == 0)
+            FP8_MONITOR.update(on=fp8_mon, rows=[])
             ids, pos = ids[None].to(dev, non_blocking=True), pos[None].to(dev, non_blocking=True)
             sync = micro == accum - 1
             ctx = ddp.no_sync() if not sync else torch.enable_grad()
-            with ctx:
+            with ctx, (eager_modules(model) if fp8_mon else contextlib.nullcontext()):
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     o = ddp(ids, labels=ids, position_ids=pos, num_loops=R, loop_seed=seed, full_backprop=full,
                             loss_reduction="sum")
+                n_fwd = len(FP8_MONITOR["rows"])
                 (o.loss * (world / n_tok)).backward()
             sub_loss[name] += torch.stack([o.loss.detach().double(), o.num_loss_tokens.double()])
             r_count[R] += 1
-        monitor = a.monitor_every and (step % a.monitor_every == 0 or step == a.total_steps - 1) and rank == 0
-        before = {n: q.detach().clone() for n, q in model.named_parameters()} if monitor else None
+            if fp8_mon:
+                rows = FP8_MONITOR["rows"]
+                # checkpointing re-runs the forward inside backward: keep forward rows only from the real forward
+                fp8_rows = rows[:n_fwd] + [r for r in rows[n_fwd:] if r["kind"] not in ("x", "w")]
+                FP8_MONITOR.update(on=False, rows=[])
+        before = snapshot(model) if monitor else None
         mstats = model_stats(model) if monitor else None
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip if a.clip > 0 else float("inf"))
         # grads are all-reduced, so every rank sees the same norm and takes the same branch
@@ -487,7 +963,10 @@ def main() -> None:
             dist.all_reduce(v)
         torch.cuda.synchronize()
         step_seconds = time.perf_counter() - t0
+        if steps_this_run:  # the first step of a run includes compilation
+            step_seconds_max = max(step_seconds_max, step_seconds)
         steps_this_run += 1
+        t_extra = time.perf_counter()  # monitor + loop stats + eval + save of this step (pause budget)
         if rank == 0 and (step % a.log_every == 0):
             tot = sum(v for v in sub_loss.values())
             row = {
@@ -501,22 +980,30 @@ def main() -> None:
             log.flush()
             print(json.dumps(row), flush=True)
         if monitor:
-            mon.write(json.dumps({"step": step + 1, "model": mstats, "update": update_stats(model, before)}) + "\n")
+            row = {"step": step + 1, "model": mstats, "update": update_stats(model, before)}
+            if a.fp8 != "none":
+                row["fp8"] = fp8_summary(fp8_rows)
+            mon.write(json.dumps(row) + "\n")
             mon.flush()
             del before
-        t_extra = time.perf_counter()
-        if ((step + 1) % a.eval_every == 0 or step + 1 == a.total_steps) and val:
+        if rank == 0 and stats_window is not None and a.loop_stats_every and (step + 1) % a.loop_stats_every == 0:
+            ids_w, pos_w = stats_window
+            ls = loop_stats(model, ids_w[None].to(dev), pos_w[None].to(dev), a.seed)
+            loop_log.write(json.dumps({"step": step + 1, **ls}) + "\n")
+            loop_log.flush()
+        if ((step + 1) % a.eval_every == 0 or step + 1 == end_step) and val:
             res = evaluate(model, val, eval_loops, a.seed, dev) if rank == 0 else None
             if rank == 0:
                 log.write(json.dumps({"step": step + 1, "eval": res}) + "\n")
                 log.flush()
                 print(json.dumps({"eval": res}), flush=True)
             dist.barrier()
-        if (step + 1) % a.save_every == 0 or step + 1 == a.total_steps:
-            if rank == 0:
-                save_ckpt(a.out, step + 1, model, opt, a.keep, run)
-            dist.barrier()
+        ms = is_ms(step + 1)
+        if (step + 1) % a.save_every == 0 or step + 1 == end_step or ms:
+            save_all(step + 1, ms)
         extra_seconds = max(extra_seconds, time.perf_counter() - t_extra)
+        if rank == 0:
+            write_timing(a.out, {"step_seconds_max": step_seconds_max, "extra_seconds": extra_seconds})
         if a.max_steps_this_run and steps_this_run >= a.max_steps_this_run:
             break
     else:

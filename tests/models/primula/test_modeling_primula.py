@@ -22,6 +22,7 @@
 """
 
 import os
+from pathlib import Path
 import tempfile
 
 import pytest
@@ -282,6 +283,169 @@ def test_prefill_matches_decode(arm, R):
     torch.testing.assert_close(torch.cat([out.logits, out2.logits], 1), full)
 
 
+@pytest.mark.parametrize("arm", ["D", "F", "G"])
+def test_cache_keeps_only_thrum_window(arm):
+    """Codex M3: the slots read by thrum loops keep only the last w-1 positions, and decoding still matches."""
+    m = make(arm)
+    R = 4
+    x = torch.randint(0, 61, (2, 13))
+    full = m(x, num_loops=R).logits
+    out = m(x[:, :7], num_loops=R, use_cache=True)
+    cache, steps = out.past_key_values, [out.logits]
+    for t in range(7, 13):
+        out = m(x[:, t : t + 1], num_loops=R, past_key_values=cache, use_cache=True)
+        steps.append(out.logits)
+    torch.testing.assert_close(torch.cat(steps, 1), full)
+    w = m.config.thrum_window
+    for r, layers in enumerate(cache.scape, start=1):
+        for slot in layers:
+            n = slot.k.shape[2]
+            assert n == (w - 1 if r % 2 == 0 else 13), (r, n)
+
+
+def test_decode_does_not_use_flex(monkeypatch):
+    """Codex M4: cached calls use SDPA, so Flex does not rebuild block masks for every new key length."""
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"], attn_backend="flex")).eval())
+    x = torch.randint(0, 61, (1, 6))
+    with torch.no_grad():  # the prefill keeps Flex (no backward on CPU)
+        out = m(x[:, :3], use_cache=True)
+
+    def boom(*a, **k):
+        raise AssertionError("flex used while decoding")
+
+    monkeypatch.setattr(mp, "_flex_compiled", boom)
+    m(x[:, 3:4], past_key_values=out.past_key_values, use_cache=True)
+
+
+@pytest.mark.parametrize("arm", ["B", "D", "G"])
+def test_left_padding_matches_unpadded(arm):
+    """Codex L1: left padding with attention_mask gives the same logits / loss as the unpadded rows."""
+    m = make(arm)
+    R = 3
+    a = torch.randint(3, 61, (1, 9))
+    b = torch.randint(3, 61, (1, 6))
+    pad = torch.zeros(1, 3, dtype=torch.long)
+    x = torch.cat([a, torch.cat([pad, b], 1)], 0)
+    mask = torch.ones_like(x)
+    mask[1, :3] = 0
+    o = m(x, attention_mask=mask, num_loops=R)
+    assert torch.isfinite(o.logits).all()
+    torch.testing.assert_close(o.logits[0], m(a, num_loops=R).logits[0])
+    torch.testing.assert_close(o.logits[1, 3:], m(b, num_loops=R).logits[0])
+    # loss ignores the padding targets
+    lb = m(b, labels=b, num_loops=R, loss_reduction="sum")
+    lp = m(x[1:], labels=x[1:], attention_mask=mask[1:], num_loops=R, loss_reduction="sum")
+    torch.testing.assert_close(lp.loss, lb.loss)
+    assert int(lp.num_loss_tokens) == int(lb.num_loss_tokens)
+
+
+def test_left_padding_decode():
+    """Prefill a left-padded batch, then decode with the growing mask; matches each row decoded alone."""
+    m = make("G")
+    R = 4
+    b = torch.randint(3, 61, (1, 8))
+    x = torch.cat([torch.zeros(1, 2, dtype=torch.long), b[:, :4]], 1)
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1]])
+    out = m(x, attention_mask=mask, num_loops=R, use_cache=True)
+    steps = [out.logits[:, 2:]]
+    for t in range(4, 8):
+        mask = torch.cat([mask, torch.ones(1, 1, dtype=torch.long)], 1)
+        out = m(b[:, t : t + 1], attention_mask=mask, num_loops=R, past_key_values=out.past_key_values, use_cache=True)
+        steps.append(out.logits)
+    torch.testing.assert_close(torch.cat(steps, 1), m(b, num_loops=R).logits)
+
+
+def test_window_starting_mid_document_with_mask():
+    """Codex: a training window that begins mid-document keeps its documents apart when a mask is given."""
+    m = make("G")
+    x = torch.randint(3, 61, (1, 8))
+    pos = torch.tensor([[5, 6, 0, 1, 2, 0, 1, 2]])
+    ref = m(x, position_ids=pos, num_loops=3).logits
+    got = m(x, position_ids=pos, attention_mask=torch.ones_like(x), num_loops=3).logits
+    torch.testing.assert_close(got, ref)
+    # changing the first document must not change the later ones
+    x2 = x.clone()
+    x2[0, :2] = (x2[0, :2] + 1) % 61
+    got2 = m(x2, position_ids=pos, attention_mask=torch.ones_like(x), num_loops=3).logits
+    torch.testing.assert_close(got2[:, 2:], got[:, 2:])
+
+
+@pytest.mark.parametrize("full_mask", [False, True])
+def test_padding_only_chunk_then_tokens(full_mask):
+    """A cache whose first chunk is all padding: the first real token is position 0 of document 0."""
+    m = make("G")
+    R = 4
+    b = torch.randint(3, 61, (1, 5))
+    mask = torch.zeros(1, 2, dtype=torch.long)
+    out = m(torch.zeros(1, 2, dtype=torch.long), attention_mask=mask, num_loops=R, use_cache=True)
+    steps = []
+    for t in range(5):
+        mask = torch.cat([mask, torch.ones(1, 1, dtype=torch.long)], 1)
+        am = mask if full_mask else torch.ones(1, 1, dtype=torch.long)
+        out = m(b[:, t : t + 1], attention_mask=am, num_loops=R, past_key_values=out.past_key_values, use_cache=True)
+        steps.append(out.logits)
+    torch.testing.assert_close(torch.cat(steps, 1), m(b, num_loops=R).logits)
+
+
+@pytest.mark.parametrize("mode", ["current", "none"])
+def test_cache_keeps_last_real_position(mode):
+    """A trailing padding token in the prefill does not reset the next position (current-chunk mask / no mask).
+
+    窓のない構成で確かめる（行の途中の padding は thrum の窓の位置を 1 つ占めるので、窓ありでは対応外）。
+    """
+    m = make("C")
+    R = 3
+    x = torch.randint(3, 61, (1, 4))
+    pos = torch.tensor([[5, 6]])
+    ref = m(x[:, :2], position_ids=pos, num_loops=R, use_cache=True)
+    refs = []
+    c = ref.past_key_values
+    for t in range(2, 4):
+        o = m(x[:, t : t + 1], num_loops=R, past_key_values=c, use_cache=True)
+        c = o.past_key_values
+        refs.append(o.logits)
+    out = m(torch.cat([x[:, :2], torch.zeros(1, 1, dtype=torch.long)], 1), position_ids=torch.tensor([[5, 6, 0]]),
+            attention_mask=torch.tensor([[1, 1, 0]]), num_loops=R, use_cache=True)
+    got = []
+    c = out.past_key_values
+    for t in range(2, 4):
+        am = torch.ones(1, 1, dtype=torch.long) if mode == "current" else None
+        o = m(x[:, t : t + 1], attention_mask=am, num_loops=R, past_key_values=c, use_cache=True)
+        c = o.past_key_values
+        got.append(o.logits)
+    torch.testing.assert_close(torch.cat(got, 1), torch.cat(refs, 1))
+
+
+def test_padding_only_prefill_then_no_mask():
+    m = make("G")
+    b = torch.randint(3, 61, (1, 3))
+    out = m(torch.zeros(1, 2, dtype=torch.long), attention_mask=torch.zeros(1, 2, dtype=torch.long), num_loops=4,
+            use_cache=True)
+    got = m(b, num_loops=4, past_key_values=out.past_key_values, use_cache=True).logits
+    torch.testing.assert_close(got, m(b, num_loops=4).logits)
+
+
+def test_full_mask_must_match_cache():
+    m = make("G")
+    x = torch.randint(3, 61, (1, 4))
+    out = m(x, num_loops=3, use_cache=True)
+    bad = torch.tensor([[0, 1, 1, 1, 1]])
+    with pytest.raises(ValueError, match="prefill again"):
+        m(x[:, :1], attention_mask=bad, num_loops=3, past_key_values=out.past_key_values, use_cache=True)
+
+
+def test_cache_tail_owns_its_storage():
+    """Codex: the trimmed thrum slot does not keep the whole prefill buffer alive."""
+    m = make("G")
+    out = m(torch.randint(0, 61, (1, 40)), num_loops=4, use_cache=True)
+    slot = out.past_key_values.scape[1][0]  # loop 2 (thrum)
+    assert slot.k.shape[2] == m.config.thrum_window - 1
+    assert slot.k.untyped_storage().nbytes() == slot.k.numel() * slot.k.element_size()
+
+
 def test_dense_arm_a():
     m = PrimulaForCausalLM(tiny_config(scape_layers=0, rosette_layers=2, corolla_layers=2)).eval()
     x = torch.randint(0, 61, (1, 8))
@@ -419,6 +583,62 @@ def test_fused_loss_in_model_with_tied_embedding():
 # ---------------------------------------------------------------------------
 
 
+def _rel(a, b):
+    return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (bf16 autocast)")
+def test_fused_ce_bf16_cuda():
+    """Codex M5: under bf16 autocast on CUDA, the fused CE is as close to fp32 as the unfused bf16 CE is."""
+    torch.manual_seed(0)
+    dev = "cuda"
+    N, d, V = 3000, 256, 8192
+    h0 = torch.randn(N, d, device=dev) * 0.5
+    w0 = torch.randn(V, d, device=dev) * 0.05
+    y = torch.randint(0, V, (N,), device=dev)
+
+    def run(kind):
+        h = h0.clone().requires_grad_()
+        w = w0.clone().requires_grad_()
+        if kind == "fp32":
+            loss = F.cross_entropy(h @ w.t(), y, reduction="sum")
+        else:
+            with torch.autocast(dev, dtype=torch.bfloat16):
+                if kind == "fused":
+                    loss = fused_linear_cross_entropy(h, w, y, chunk_size=1024)
+                else:
+                    loss = F.cross_entropy((h @ w.t()).float(), y, reduction="sum")
+        loss.backward()
+        return loss.detach(), h.grad, w.grad
+
+    ref = run("fp32")
+    fused = run("fused")
+    plain = run("plain")
+    for i, name in enumerate(("loss", "grad_h", "grad_w")):
+        e_fused, e_plain = _rel(fused[i], ref[i]), _rel(plain[i], ref[i])
+        assert e_fused <= 1.5 * e_plain + 1e-4, (name, e_fused, e_plain)
+        assert e_fused < 2e-2, (name, e_fused)
+    assert fused[1].dtype == torch.float32 and fused[2].dtype == torch.float32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (bf16 autocast)")
+def test_fused_loss_in_model_bf16_cuda():
+    """The model's fused loss and the unfused loss give the same loss and gradients under bf16 autocast."""
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"], vocab_size=512))).cuda()
+    x = torch.randint(0, 512, (2, 64), device="cuda")
+    grads = []
+    for fused in (True, False):
+        m.zero_grad()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = m(x, labels=x, num_loops=3, loss_reduction="sum", fused_loss=fused)
+        out.loss.backward()
+        grads.append((out.loss.detach(), {n: q.grad.clone() for n, q in m.named_parameters() if q.grad is not None}))
+    assert _rel(grads[0][0], grads[1][0]) < 5e-3
+    for n, g in grads[1][1].items():
+        assert _rel(grads[0][1][n], g) < 3e-2, n
+
+
 def test_residual_stream_stays_fp32_under_autocast():
     m = PrimulaForCausalLM(tiny_config())
     x = torch.randint(0, 61, (1, 8))
@@ -493,3 +713,182 @@ def test_ddp_global_token_mean():
     mp.spawn(_ddp_worker, args=(2, port, state, batches, result), nprocs=2, join=True)
     for n, v in ref.items():
         torch.testing.assert_close(result[n], v, msg=n)
+
+
+# ---------------------------------------------------------------------------
+# FP8 (design §5.2); CPU tests use the dequantising emulation, the CUDA test the kernels
+# ---------------------------------------------------------------------------
+
+
+def test_fp8_quantisers():
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    x = torch.randn(64, 96) * 3
+    for fmt, tol in ((torch.float8_e4m3fn, 0.04), (torch.float8_e5m2, 0.08)):
+        q, inv = mp._quant_tensor(x, fmt)
+        assert _rel(q.float() * inv, x) < tol
+        assert float(q.float().abs().max()) == mp._fp8_max(fmt)  # the amax maps to the format maximum
+        q, sc = mp._quant_mx(x, fmt)
+        assert sc.shape == (64, 3)
+        assert torch.equal(torch.exp2(torch.log2(sc).round()), sc)  # powers of two
+        deq = (q.float().view(64, 3, 32) * sc[..., None]).view(64, 96)
+        assert _rel(deq, x) < tol
+
+
+def test_fp8_to_blocked_matches_torch_reference():
+    import ast
+    import inspect
+
+    import transformers.models.primula.modeling_primula as mp
+
+    # torch's reference (torch/testing/_internal/common_quantized.py) without importing that module, which
+    # pulls in test-only dependencies
+    src = Path(inspect.getfile(torch)).parent / "testing" / "_internal" / "common_quantized.py"
+    tree = ast.parse(src.read_text())
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("ceil_div", "to_blocked")]
+    ns = {"torch": torch}
+    exec(compile(ast.Module(body=funcs, type_ignores=[]), str(src), "exec"), ns)
+    to_blocked = ns["to_blocked"]
+
+    s = torch.rand(200, 7)
+    torch.testing.assert_close(mp._to_blocked(s), to_blocked(s).flatten())
+
+
+@pytest.mark.parametrize("recipe", ["tensor", "mx"])
+def test_fp8_linear_close_to_fp32(recipe):
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    x = torch.randn(64, 96, requires_grad=True)
+    w = (torch.randn(128, 96) * 0.1).requires_grad_()
+    y = mp._FP8Linear.apply(x, w, recipe, "t")
+    gy = torch.randn_like(y.float())
+    (y.float() * gy).sum().backward()
+    gx, gw = x.grad.clone(), w.grad.clone()
+    x.grad = w.grad = None
+    y0 = x @ w.t()
+    (y0 * gy).sum().backward()
+    assert _rel(y.float(), y0) < 0.05
+    assert _rel(gx, x.grad) < 0.1 and _rel(gw, w.grad) < 0.1
+    assert y.dtype == torch.bfloat16 and gx.dtype == x.dtype and gw.dtype == w.dtype
+
+
+def test_convert_to_fp8_targets_and_off_switch():
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"]))).eval()
+    x = torch.randint(0, 61, (1, 32))
+    ref = m(x, num_loops=3).logits
+    keys = list(m.state_dict())
+    names = mp.convert_to_fp8(m, "tensor")
+    assert keys == list(m.state_dict())
+    assert all(n.split(".")[-1] in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+               for n in names)
+    assert not any(n.endswith("attn.gate_proj") for n in names)  # the attention output gate stays in fp32
+    assert type(m.model.scape[0].attn.gate_proj) is torch.nn.Linear
+    assert type(m.lm_head) is torch.nn.Linear
+    n_layers = 1 + 2 + 1  # rosette + scape + corolla
+    assert len(names) == 7 * n_layers
+    out = m(x, num_loops=3).logits
+    assert _rel(out, ref) < 0.1 and not torch.equal(out, ref)
+    mp.convert_to_fp8(m, None)
+    torch.testing.assert_close(m(x, num_loops=3).logits, ref)
+
+
+def test_fp8_model_grads_and_recompute():
+    """FP8 training step on CPU: close to fp32, and activation checkpointing reproduces the same gradients."""
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"])))
+    x = torch.randint(0, 61, (1, 32))
+
+    def grads(ckpt):
+        m.zero_grad()
+        m.model.gradient_checkpointing = ckpt
+        out = m(x, labels=x, num_loops=4, full_backprop=True, loss_reduction="sum")
+        out.loss.backward()
+        return out.loss.detach(), {n: q.grad.clone() for n, q in m.named_parameters() if q.grad is not None}
+
+    l32, g32 = grads(False)
+    mp.convert_to_fp8(m, "mx")
+    l8, g8 = grads(False)
+    l8c, g8c = grads(True)
+    assert _rel(l8, l32) < 0.02
+    assert _rel(torch.cat([g.flatten() for g in g8.values()]), torch.cat([g.flatten() for g in g32.values()])) < 0.15
+    torch.testing.assert_close(l8c, l8, rtol=0, atol=0)
+    for n in g8:
+        torch.testing.assert_close(g8c[n], g8[n], rtol=0, atol=0)
+    m.model.gradient_checkpointing = False
+
+
+def test_fp8_monitor_rows():
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"])))
+    mp.convert_to_fp8(m, "tensor")
+    x = torch.randint(0, 61, (1, 32))
+    mp.FP8_MONITOR.update(on=True, rows=[])
+    try:
+        m(x, labels=x, num_loops=4, full_backprop=True).loss.backward()
+        rows = list(mp.FP8_MONITOR["rows"])
+    finally:
+        mp.FP8_MONITOR.update(on=False, rows=[])
+    wheres = {r["where"] for r in rows}
+    assert {"rosette", "corolla", "loop1/pin", "loop2/thrum", "loop4/thrum"} <= wheres
+    assert {"x", "w", "dy", "wt", "dyt", "xt"} <= {r["kind"] for r in rows}
+    assert all(0 <= r["underflow"] <= 1 and 0 <= r["saturated"] <= 1 for r in rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (FP8 kernels)")
+@pytest.mark.parametrize("recipe", ["tensor", "mx"])
+def test_fp8_kernels_match_emulation_cuda(recipe):
+    """The cuBLAS FP8 kernels give the emulated result (same quantised inputs, fp32 accumulation)."""
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    x = torch.randn(4096, 2048, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(6144, 2048, device="cuda") * 0.02).requires_grad_()
+    y = mp._FP8Linear.apply(x, w, recipe, "t")
+    gy = torch.randn_like(y)
+    y.backward(gy)
+    gx, gw = x.grad.clone(), w.grad.clone()
+    xc = x.detach().cpu().float().requires_grad_()
+    wc = w.detach().cpu().requires_grad_()
+    yc = mp._FP8Linear.apply(xc, wc, recipe, "t")
+    yc.float().backward(gy.cpu().float())
+    assert _rel(y.float().cpu(), yc.float()) < 1e-2
+    assert _rel(gx.float().cpu(), xc.grad) < 1e-2 and _rel(gw.cpu(), wc.grad) < 1e-2
+
+
+def test_fp8_monitor_tags_with_checkpointing():
+    """With activation checkpointing the tags of the recomputed layers stay right, and dropping the forward
+    rows recorded during backward (as train_primula.py does) leaves exactly the rows of a run without it."""
+    import collections
+
+    import transformers.models.primula.modeling_primula as mp
+
+    torch.manual_seed(0)
+    m = perturb(PrimulaForCausalLM(tiny_config(**ARMS["G"])))
+    mp.convert_to_fp8(m, "tensor")
+    x = torch.randint(0, 61, (1, 32))
+
+    def rows(ckpt):
+        m.zero_grad()
+        m.model.gradient_checkpointing = ckpt
+        mp.FP8_MONITOR.update(on=True, rows=[])
+        try:
+            o = m(x, labels=x, num_loops=4, full_backprop=True)
+            n_fwd = len(mp.FP8_MONITOR["rows"])
+            o.loss.backward()
+            r = mp.FP8_MONITOR["rows"]
+            r = r[:n_fwd] + [q for q in r[n_fwd:] if q["kind"] not in ("x", "w")]
+        finally:
+            mp.FP8_MONITOR.update(on=False, rows=[])
+            m.model.gradient_checkpointing = False
+        return collections.Counter((q["name"], q["where"], q["kind"]) for q in r)
+
+    assert rows(True) == rows(False)

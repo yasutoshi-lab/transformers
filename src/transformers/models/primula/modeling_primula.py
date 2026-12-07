@@ -286,6 +286,13 @@ class AttnMeta:
         q_doc: `(batch, q_len)` document ordinal of each query.
         k_doc: `(batch, k_len)` document ordinal of each key.
         backend: "sdpa" or "flex".
+        k_valid: `(batch, k_len)` False for padding keys (None = all valid). A padding query may still attend
+            to its own key, so that its row is never empty (an empty row gives NaN, which would then leak
+            through `0 * NaN` in the value product). Padding is meant to be on the left: the thrum window counts
+            row slots, so padding in the middle of a row would take a place in the window.
+
+    K/V の数が `k_len` より少ない場合（thrum の窓の外を捨てたキャッシュ）は、後ろの位置の K/V とみなして
+    `k_idx` などの末尾を使う。
     """
 
     q_idx: torch.Tensor
@@ -293,37 +300,54 @@ class AttnMeta:
     q_doc: torch.Tensor
     k_doc: torch.Tensor
     backend: str = "sdpa"
+    k_valid: torch.Tensor | None = None
 
     def __post_init__(self):
         self._masks = {}
 
-    def sdpa_mask(self, window: int | None) -> torch.Tensor:
+    def _keys(self, k_len: int | None):
+        """Key-side tensors for the last `k_len` keys (all keys when None)."""
+        K = self.k_idx.shape[1]
+        n = K if k_len is None else k_len
+        if n > K:
+            raise ValueError(f"{n} keys given but only {K} key positions are known")
+        kv = None if self.k_valid is None else self.k_valid[:, K - n :]
+        return self.k_idx[:, K - n :], self.k_doc[:, K - n :], kv
+
+    def sdpa_mask(self, window: int | None, k_len: int | None = None) -> torch.Tensor:
         """Boolean `(batch, 1, q_len, k_len)` mask; True = attend."""
-        if window not in self._masks:
-            qi, ki = self.q_idx[:, :, None], self.k_idx[:, None, :]
-            m = (ki <= qi) & (self.q_doc[:, :, None] == self.k_doc[:, None, :])
+        key = ("sdpa", window, k_len)
+        if key not in self._masks:
+            k_idx, k_doc, k_valid = self._keys(k_len)
+            qi, ki = self.q_idx[:, :, None], k_idx[:, None, :]
+            m = (ki <= qi) & (self.q_doc[:, :, None] == k_doc[:, None, :])
             if window is not None:
                 m = m & (qi - ki < window)
-            self._masks[window] = m[:, None]
-        return self._masks[window]
+            if k_valid is not None:
+                m = m & (k_valid[:, None, :] | (ki == qi))
+            self._masks[key] = m[:, None]
+        return self._masks[key]
 
-    def flex_mask(self, window: int | None):
-        """FlexAttention block mask (built lazily, cached per window)."""
-        key = ("flex", window)
+    def flex_mask(self, window: int | None, k_len: int | None = None):
+        """FlexAttention block mask (built lazily, cached per window and key count)."""
+        key = ("flex", window, k_len)
         if key not in self._masks:
             from torch.nn.attention.flex_attention import create_block_mask
 
-            q_idx_t, k_idx_t, q_doc, k_doc = self.q_idx, self.k_idx, self.q_doc, self.k_doc
+            k_idx_t, k_doc, k_valid = self._keys(k_len)
+            q_idx_t, q_doc = self.q_idx, self.q_doc
 
             def mask_mod(b, h, q, k):
                 qi, ki = q_idx_t[b, q], k_idx_t[b, k]
                 ok = (ki <= qi) & (q_doc[b, q] == k_doc[b, k])
                 if window is not None:
                     ok = ok & (qi - ki < window)
+                if k_valid is not None:
+                    ok = ok & (k_valid[b, k] | (ki == qi))
                 return ok
 
             B, Q = self.q_idx.shape
-            K = self.k_idx.shape[1]
+            K = k_idx_t.shape[1]
             self._masks[key] = create_block_mask(mask_mod, B, None, Q, K, device=self.q_idx.device)
         return self._masks[key]
 
@@ -332,15 +356,20 @@ _flex_compiled = None
 
 
 def _attend(q, k, v, meta: AttnMeta, window: int | None) -> torch.Tensor:
-    """GQA attention with document / causal / window masking. Shapes: q `(B,Hq,T,D)`, k/v `(B,Hkv,S,D)`."""
+    """GQA attention with document / causal / window masking. Shapes: q `(B,Hq,T,D)`, k/v `(B,Hkv,S,D)`.
+
+    S が `meta` のキーの数より少ないときは、末尾の S 個の位置の K/V として扱う（窓で切ったキャッシュ）。
+    """
+    S = k.shape[2]
+    k_len = None if S == meta.k_idx.shape[1] else S
     if meta.backend == "flex":
         global _flex_compiled
         if _flex_compiled is None:
             from torch.nn.attention.flex_attention import flex_attention
 
             _flex_compiled = torch.compile(flex_attention, dynamic=False)
-        return _flex_compiled(q, k, v, block_mask=meta.flex_mask(window), enable_gqa=True)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=meta.sdpa_mask(window), enable_gqa=True)
+        return _flex_compiled(q, k, v, block_mask=meta.flex_mask(window, k_len), enable_gqa=True)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=meta.sdpa_mask(window, k_len), enable_gqa=True)
 
 
 class PrimulaAttention(nn.Module):
@@ -561,18 +590,32 @@ class PrimulaReadout(nn.Module):
 
 
 class _KVSlot:
-    """Append-only K/V store of one (consumer loop, layer)."""
+    """Append-only K/V store of one (consumer loop, layer).
 
-    def __init__(self):
+    1 つの（読む側のループ・層）の K/V。`keep` があれば、次の呼び出しで読まれうる末尾 `keep` 個だけを残す
+    （thrum の窓 w では w-1 個。設計書 §2.6 の容量の削減）。
+
+    Args:
+        keep (int | None): Number of most recent positions to keep after each call (None = all).
+    """
+
+    def __init__(self, keep: int | None = None):
         self.k = None
         self.v = None
+        self.keep = keep
 
     def extend(self, kv):
+        """Append this call's K/V and return all K/V the current queries may read."""
         k, v = kv
         if self.k is not None:
             k = torch.cat([self.k, k], dim=2)
             v = torch.cat([self.v, v], dim=2)
-        self.k, self.v = k, v
+        if self.keep is not None and k.shape[2] > self.keep:
+            # copy: a view of the tail would keep the whole prefill buffer alive
+            n = self.keep
+            self.k, self.v = k[:, :, k.shape[2] - n :].clone(), v[:, :, v.shape[2] - n :].clone()
+        else:
+            self.k, self.v = k, v
         return k, v
 
 
@@ -583,7 +626,8 @@ class PrimulaCache:
     ループ r-1 が作ったもの、r=1 は Rosette の花粉）を、過去の位置について保持する。最後のループが作る K/V は
     誰も読まないので持たない。R は生成の途中で変えられない。
 
-    TODO(§2.6): 終端共有方式と、thrum の窓の外を捨てる容量の削減は未実装。
+    thrum のループ（窓 w）が読む K/V は、次の位置から読まれうる末尾の w-1 個だけを残す。
+    TODO(§2.6): 終端共有方式は未実装（評価用の実装は eval_kv_share.py）。
 
     Args:
         config (PrimulaConfig): Model configuration.
@@ -594,11 +638,17 @@ class PrimulaCache:
         self.num_loops = num_loops
         self.rosette = [_KVSlot() for _ in range(config.rosette_layers)]
         self.corolla = [_KVSlot() for _ in range(config.corolla_layers)]
-        self.scape = [[_KVSlot() for _ in range(config.scape_layers)] for _ in range(num_loops)]
+        self.scape = []
+        for r in range(1, num_loops + 1):
+            w = config.thrum_window if r % 2 == 0 else None  # loop r is thrum when r is even
+            keep = None if w is None else max(w - 1, 0)
+            self.scape.append([_KVSlot(keep) for _ in range(config.scape_layers)])
         self.k_doc = None
+        self.k_valid = None
         self.length = 0
         self.last_doc = None
         self.last_pos = None
+        self.seen_valid = None  # (B,) whether the row has had a non-padding token
 
     def get_seq_length(self) -> int:
         return self.length
@@ -770,22 +820,45 @@ class PrimulaModel(PrimulaPreTrainedModel):
             return checkpoint(fn, *args, use_reentrant=False)
         return fn(*args)
 
-    def _positions(self, input_ids, position_ids, cache: PrimulaCache | None):
-        """Return `(position_ids, doc_index, q_idx)` for the current tokens."""
+    def _positions(self, input_ids, position_ids, cache: PrimulaCache | None, attention_mask=None):
+        """Return `(position_ids, doc_index, q_idx)` for the current tokens.
+
+        `attention_mask`（`(B, past + T)` または `(B, T)`、0 が padding）があり `position_ids` がなければ、
+        位置は padding を数えない通し番号にする（左詰めの padding はすべて位置 0）。
+        """
         B, T = input_ids.shape
         dev = input_ids.device
         past = cache.length if cache is not None else 0
         q_idx = torch.arange(past, past + T, device=dev)[None].expand(B, T)
+        valid = attention_mask[:, -T:].bool() if attention_mask is not None else torch.ones(B, T, dtype=torch.bool, device=dev)
+        # a row that has not had a real token yet (left padding so far) starts from "before position / doc 0"
+        seen = (
+            cache.seen_valid
+            if cache is not None and cache.seen_valid is not None
+            else torch.zeros(B, dtype=torch.bool, device=dev)
+        )
+        if position_ids is None and attention_mask is not None:
+            m = attention_mask.long()
+            if m.shape[1] == T and past and cache is not None and cache.last_pos is not None:
+                base = torch.where(seen, cache.last_pos, torch.full_like(cache.last_pos, -1))
+                position_ids = (base[:, None] + torch.cumsum(m, dim=1)).clamp(min=0)  # (B, T) mask while decoding
+            else:
+                position_ids = (torch.cumsum(m, dim=1) - 1).clamp(min=0)[:, -T:]
         if position_ids is None:
             if cache is not None and cache.last_pos is not None:
-                position_ids = cache.last_pos[:, None] + 1 + torch.arange(T, device=dev)[None]
+                base = torch.where(seen, cache.last_pos, torch.full_like(cache.last_pos, -1))
+                position_ids = base[:, None] + 1 + torch.arange(T, device=dev)[None]
             else:
                 position_ids = q_idx.clone()
-        start = (position_ids == 0).long()
+        # a document starts at position 0 and at the first real token of a row (a window may begin mid-document);
+        # padding never opens a document
+        first = valid & (torch.cumsum(valid.long(), dim=1) == 1) & ~seen[:, None]
+        start = ((position_ids == 0) & valid) | first
         if cache is not None and cache.last_doc is not None:
-            doc = cache.last_doc[:, None] + torch.cumsum(start, dim=1)
+            base = torch.where(seen, cache.last_doc, torch.full_like(cache.last_doc, -1))
         else:
-            doc = torch.cumsum(start, dim=1) - start[:, :1]  # first token is doc 0 whether or not pos==0
+            base = torch.full((B,), -1, dtype=torch.long, device=dev)
+        doc = (base[:, None] + torch.cumsum(start.long(), dim=1)).clamp(min=0)
         return position_ids, doc, q_idx
 
     # -- forward -----------------------------------------------------------
@@ -801,6 +874,7 @@ class PrimulaModel(PrimulaPreTrainedModel):
         use_cache: bool = False,
         output_loop_states: bool = False,
         zero_corolla_diff: bool = False,
+        attention_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> PrimulaModelOutput:
         cfg = self.config
@@ -816,16 +890,38 @@ class PrimulaModel(PrimulaPreTrainedModel):
         if cache is not None and self.looped and cache.num_loops != R:
             raise ValueError(f"cache was built for R={cache.num_loops}, got R={R}")
 
-        position_ids, doc, q_idx = self._positions(input_ids, position_ids, cache)
+        if attention_mask is not None:
+            past = cache.length if cache is not None else 0
+            if attention_mask.shape != (B, past + T) and attention_mask.shape != (B, T):
+                raise ValueError(f"attention_mask must be (B, past+T) or (B, T), got {tuple(attention_mask.shape)}")
+            if past and attention_mask.shape[1] == past + T:
+                known = cache.k_valid if cache.k_valid is not None else torch.ones(B, past, dtype=torch.bool, device=dev)
+                if not torch.equal(attention_mask[:, :past].bool(), known):
+                    raise ValueError("the past part of attention_mask differs from the cached one; prefill again")
+        position_ids, doc, q_idx = self._positions(input_ids, position_ids, cache, attention_mask)
         k_doc = doc if cache is None or cache.k_doc is None else torch.cat([cache.k_doc, doc], dim=1)
         k_idx = torch.arange(k_doc.shape[1], device=dev)[None].expand(B, -1)
-        meta = AttnMeta(q_idx, k_idx, doc, k_doc, backend=cfg.attn_backend)
+        k_valid = None
+        if attention_mask is not None or (cache is not None and cache.k_valid is not None):
+            cur = attention_mask[:, -T:].bool() if attention_mask is not None else torch.ones(B, T, dtype=torch.bool, device=dev)
+            if cache is not None and cache.length:
+                prev = cache.k_valid
+                if prev is None:
+                    prev = torch.ones(B, cache.length, dtype=torch.bool, device=dev)
+                k_valid = torch.cat([prev, cur], dim=1)
+            else:
+                k_valid = cur
+        # Decoding calls have a new key count every time: Flex would rebuild the block mask and recompile, so
+        # calls that extend a cache use SDPA (Codex M4). Training and the first (prefill) call keep the configured
+        # backend.
+        backend = "sdpa" if cache is not None and cache.length else cfg.attn_backend
+        meta = AttnMeta(q_idx, k_idx, doc, k_doc, backend=backend, k_valid=k_valid)
         rope = self.rotary(position_ids)
 
         h = _hp(self.embed_tokens(input_ids))
         for i, layer in enumerate(self.rosette):
             slot = cache.rosette[i] if cache is not None else None
-            h = self._ckpt(lambda x, layer=layer, slot=slot: layer(x, rope, meta, slot), h)
+            h = self._ckpt(lambda x, layer=layer, slot=slot: _tagged("rosette", layer, x, rope, meta, slot), h)
 
         loop_states, loop_kvs = ([], []) if output_loop_states else (None, None)
         if self.looped:
@@ -842,10 +938,11 @@ class PrimulaModel(PrimulaPreTrainedModel):
                 ti = self._type_index(tau)
                 window = self._window(tau)
                 track = torch.is_grad_enabled() and r >= first_grad
+                where = f"loop{r}/{'pin' if tau == PIN else 'thrum'}"
                 with torch.set_grad_enabled(track):
                     if r == 1 and cfg.pollination:
                         pollen_tau = self._type_index(THRUM)
-                        kv_prev = [layer.kv_of(e, pollen_tau, rope) for layer in self.scape]
+                        kv_prev = [_tagged(where, layer.kv_of, e, pollen_tau, rope) for layer in self.scape]
                     s = self.injection(s, e)
                     need_out = cfg.pollination and (r < R)
                     kv_out = []
@@ -853,10 +950,11 @@ class PrimulaModel(PrimulaPreTrainedModel):
                         slot = cache.scape[r - 1][l] if cache is not None else None
                         kv_in = kv_prev[l] if cfg.pollination else None
 
-                        def run(x, kvi_k, kvi_v, layer=layer, ti=ti, window=window, slot=slot, need_out=need_out):
+                        def run(x, kvi_k, kvi_v, layer=layer, ti=ti, window=window, slot=slot, need_out=need_out,
+                                where=where):
                             kvi = None if kvi_k is None else (kvi_k, kvi_v)
-                            out, kvo = layer(
-                                x, ti, kvi, rope, meta, window, need_out, not cfg.pollination, slot
+                            out, kvo = _tagged(
+                                where, layer, x, ti, kvi, rope, meta, window, need_out, not cfg.pollination, slot
                             )
                             return (out,) if kvo is None else (out, kvo[0], kvo[1])
 
@@ -875,16 +973,26 @@ class PrimulaModel(PrimulaPreTrainedModel):
 
         for i, layer in enumerate(self.corolla):
             slot = cache.corolla[i] if cache is not None else None
-            h = self._ckpt(lambda x, layer=layer, slot=slot: layer(x, rope, meta, slot), h)
+            h = self._ckpt(lambda x, layer=layer, slot=slot: _tagged("corolla", layer, x, rope, meta, slot), h)
         h = self.norm(h)
         if not torch.is_autocast_enabled(dev.type):
             h = h.to(self.embed_tokens.weight.dtype)
 
         if cache is not None:
             cache.k_doc = k_doc
+            cache.k_valid = k_valid
             cache.length += T
-            cache.last_doc = doc[:, -1]
-            cache.last_pos = position_ids[:, -1]
+            # position / document of the last real token of each row (kept when this chunk is all padding)
+            cur = attention_mask[:, -T:].bool() if attention_mask is not None else torch.ones(B, T, dtype=torch.bool, device=dev)
+            has = cur.any(dim=1)
+            last = (cur.long() * torch.arange(1, T + 1, device=dev)).argmax(dim=1)
+            lp = position_ids.gather(1, last[:, None])[:, 0]
+            ld = doc.gather(1, last[:, None])[:, 0]
+            if cache.last_pos is not None:
+                lp = torch.where(has, lp, cache.last_pos)
+                ld = torch.where(has, ld, cache.last_doc)
+            cache.last_pos, cache.last_doc = lp, ld
+            cache.seen_valid = has if cache.seen_valid is None else cache.seen_valid | has
         return PrimulaModelOutput(
             last_hidden_state=h,
             past_key_values=cache if use_cache else None,
@@ -1010,6 +1118,7 @@ class PrimulaForCausalLM(PrimulaPreTrainedModel):
         use_cache: bool = False,
         output_loop_states: bool = False,
         zero_corolla_diff: bool = False,
+        attention_mask: torch.Tensor | None = None,
         loss_reduction: str = "mean",
         fused_loss: bool = True,
         return_logits: bool | None = None,
@@ -1028,6 +1137,7 @@ class PrimulaForCausalLM(PrimulaPreTrainedModel):
             use_cache (bool): Return / update a `PrimulaCache`.
             output_loop_states (bool): Return per-loop states and K/V (diagnostics).
             zero_corolla_diff (bool): Evaluate with the Corolla difference term set to 0 (design §6.2).
+            attention_mask (torch.Tensor | None): `(B, past + T)` or `(B, T)`; 0 marks padding.
             loss_reduction (str): "mean" or "sum".
             fused_loss (bool): Use the fused linear cross-entropy (no full logits).
             return_logits (bool | None): Compute full logits. Defaults to `labels is None or not fused_loss`.
@@ -1050,6 +1160,7 @@ class PrimulaForCausalLM(PrimulaPreTrainedModel):
             use_cache=use_cache,
             output_loop_states=output_loop_states,
             zero_corolla_diff=zero_corolla_diff,
+            attention_mask=attention_mask,
         )
         hidden = out.last_hidden_state
         if return_logits is None:
@@ -1061,6 +1172,9 @@ class PrimulaForCausalLM(PrimulaPreTrainedModel):
             tgt = labels[:, 1:].clone()
             if position_ids is not None:
                 tgt[position_ids[:, 1:] == 0] = -100  # never predict the first token of the next document
+            if attention_mask is not None:
+                am = attention_mask[:, -tgt.shape[1] - 1 :].bool()
+                tgt[~(am[:, 1:] & am[:, :-1])] = -100  # no padding targets and no prediction from padding
             valid = tgt != -100
             n_tok = valid.sum()
             if fused_loss:
@@ -1080,8 +1194,213 @@ class PrimulaForCausalLM(PrimulaPreTrainedModel):
         )
 
 
+# ---------------------------------------------------------------------------
+# FP8 linear layers (design §5.2)
+# ---------------------------------------------------------------------------
+
+FP8_RECIPES = ("tensor", "mx")
+_FP8_TARGETS = {"attn": ("q_proj", "k_proj", "v_proj", "o_proj"), "mlp": ("gate_proj", "up_proj", "down_proj")}
+# Where the current forward is (set by PrimulaModel.forward): "rosette" / "corolla" or (loop r, type tau).
+_FP8_CTX = {"where": "rosette"}
+# Quantisation statistics, filled only while FP8_MONITOR["on"] is True (one dict per quantised tensor).
+# Recording is skipped while torch.compile traces (run the monitored forward eagerly, e.g. with
+# torch.compiler.set_stance("force_eager")), so the tag and the switch never become guards of a compiled graph.
+FP8_MONITOR = {"on": False, "rows": []}
+
+
+def _tagged(where: str, fn, *args):
+    """Call `fn(*args)` with the FP8 monitor tag set to `where`.
+
+    checkpointing の再計算でも同じタグになるよう、タグは checkpoint される関数の中で設定する。
+    """
+    if not torch.compiler.is_compiling():
+        _FP8_CTX["where"] = where
+    return fn(*args)
+
+
+def _fp8_max(fmt: torch.dtype) -> float:
+    return float(torch.finfo(fmt).max)
+
+
+def _fp8_emax(fmt: torch.dtype) -> int:
+    # exponent of the largest normal: e4m3fn 448 = 1.75 * 2^8, e5m2 57344 = 1.75 * 2^15
+    return 8 if fmt == torch.float8_e4m3fn else 15
+
+
+def _quant_tensor(x: torch.Tensor, fmt: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tensor-wise dynamic scaling: the absolute maximum maps to the largest finite value of `fmt`.
+
+    Returns `(q, inv_scale)` with `x ≈ q.float() * inv_scale` (inv_scale is a 0-d fp32 tensor).
+    """
+    xf = x.float()
+    amax = xf.abs().amax().clamp_min(1e-12)
+    scale = _fp8_max(fmt) / amax
+    q = (xf * scale).clamp(-_fp8_max(fmt), _fp8_max(fmt)).to(fmt)
+    return q, (1.0 / scale).to(torch.float32)
+
+
+def _quant_mx(x: torch.Tensor, fmt: torch.dtype, block: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    """MX scaling (OCP MX v1.0): one power-of-two scale per `block` elements along the last dim.
+
+    共有指数は floor(log2(amax)) - emax（要素形式の最大の指数）。ブロックの最大値は [2^emax, 2^(emax+1)) に入るので、
+    形式の最大値（E4M3 は 448）を超えた分は飽和させる。
+
+    Returns `(q, scales)` with `q` of shape `x.shape` and `scales` `(rows, cols // block)` as float32 powers of two.
+    """
+    R, K = x.shape
+    xb = x.float().view(R, K // block, block)
+    amax = xb.abs().amax(-1)
+    e = torch.floor(torch.log2(amax.clamp_min(2.0**-126))) - _fp8_emax(fmt)
+    e = e.clamp(-127, 127)
+    scale = torch.exp2(e)
+    q = (xb / scale[..., None]).clamp(-_fp8_max(fmt), _fp8_max(fmt)).to(fmt).view(R, K)
+    return q, scale
+
+
+def _to_blocked(s: torch.Tensor) -> torch.Tensor:
+    """Swizzle a `(rows, cols)` scale matrix into the cuBLAS block-scaling layout (SWIZZLE_32_4_4)."""
+    rows, cols = s.shape
+    rb, cb = -(-rows // 128), -(-cols // 4)
+    pad = torch.zeros((rb * 128, cb * 4), device=s.device, dtype=s.dtype)
+    pad[:rows, :cols] = s
+    blocks = pad.view(rb, 128, cb, 4).permute(0, 2, 1, 3)
+    return blocks.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1, 32, 16).flatten()
+
+
+def _record(kind: str, x: torch.Tensor, q: torch.Tensor, fmt: torch.dtype, name: str, where) -> None:
+    if torch.compiler.is_compiling() or not FP8_MONITOR["on"]:
+        return
+    with torch.no_grad():
+        nz = x != 0
+        n = max(int(nz.sum()), 1)
+        under = int((nz & (q.float() == 0)).sum()) / n
+        sat = int((q.float().abs() >= _fp8_max(fmt)).sum()) / x.numel()
+    FP8_MONITOR["rows"].append({"name": name, "where": where, "kind": kind, "underflow": under, "saturated": sat})
+
+
+def _fp8_gemm(a: torch.Tensor, bt: torch.Tensor, fa: torch.dtype, fb: torch.dtype, recipe: str,
+              out_dtype: torch.dtype, tag: tuple) -> torch.Tensor:
+    """`a @ bt.T` with both operands quantised to FP8 along the contraction dim (fp32 accumulation).
+
+    a: `(M, K)`, bt: `(N, K)`. On CPU (tests) the quantised values are dequantised and multiplied in fp32,
+    which is what the kernel computes up to the accumulation order.
+    """
+    name, where, ka, kb = tag
+    if recipe == "tensor":
+        qa, sa = _quant_tensor(a, fa)
+        qb, sb = _quant_tensor(bt, fb)
+        _record(ka, a, qa, fa, name, where)
+        _record(kb, bt, qb, fb, name, where)
+        if a.is_cuda:
+            return torch._scaled_mm(qa, qb.t(), scale_a=sa, scale_b=sb, out_dtype=out_dtype)
+        return ((qa.float() * sa) @ (qb.float() * sb).t()).to(out_dtype)
+    qa, sa = _quant_mx(a, fa)
+    qb, sb = _quant_mx(bt, fb)
+    _record(ka, a, qa, fa, name, where)
+    _record(kb, bt, qb, fb, name, where)
+    if a.is_cuda:
+        st, sw = F.ScalingType.BlockWise1x32, F.SwizzleType.SWIZZLE_32_4_4
+        return F.scaled_mm(
+            qa, qb.t(), _to_blocked(sa.to(torch.float8_e8m0fnu)), st, _to_blocked(sb.to(torch.float8_e8m0fnu)), st,
+            sw, sw, output_dtype=out_dtype,
+        )
+    deq_a = (qa.float().view(*sa.shape, 32) * sa[..., None]).view_as(qa)
+    deq_b = (qb.float().view(*sb.shape, 32) * sb[..., None]).view_as(qb)
+    return (deq_a @ deq_b.t()).to(out_dtype)
+
+
+class _FP8Linear(torch.autograd.Function):
+    """`x @ W.T` with E4M3 activations / weights and E5M2 output gradients (design §5.2).
+
+    スケールは呼び出しごとにその場で求め、履歴を持たない。逆向きでは保存した入力（量子化前）から量子化し直すので、
+    activation checkpointing の再計算でも同じ量子化になる。
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, recipe, name):
+        where = None if torch.compiler.is_compiling() else _FP8_CTX["where"]
+        ctx.save_for_backward(x, weight)
+        ctx.recipe, ctx.name, ctx.where = recipe, name, where
+        return _fp8_gemm(x, weight, torch.float8_e4m3fn, torch.float8_e4m3fn, recipe, torch.bfloat16,
+                         (name, where, "x", "w"))
+
+    @staticmethod
+    def backward(ctx, gy):
+        x, weight = ctx.saved_tensors
+        tag = (ctx.name, ctx.where)
+        gx = gw = None
+        if ctx.needs_input_grad[0]:
+            gx = _fp8_gemm(gy, weight.t().contiguous(), torch.float8_e5m2, torch.float8_e4m3fn, ctx.recipe,
+                           torch.bfloat16, (*tag, "dy", "wt")).to(x.dtype)
+        if ctx.needs_input_grad[1]:
+            gw = _fp8_gemm(gy.t().contiguous(), x.t().contiguous(), torch.float8_e5m2, torch.float8_e4m3fn,
+                           ctx.recipe, torch.float32, (*tag, "dyt", "xt")).to(weight.dtype)
+        return gx, gw, None, None
+
+
+class PrimulaFP8Linear(nn.Linear):
+    """`nn.Linear` whose matmul runs in FP8 while `fp8_recipe` is set (parameters and state dict unchanged).
+
+    `convert_to_fp8` がクラスを差し替える。重みの原本は fp32 のまま。次元が量子化の単位（tensor: 16、mx: 32）で
+    割り切れない呼び出しと、`fp8_recipe` が None のときは通常の nn.Linear として計算する。
+    """
+
+    fp8_recipe: str | None = None
+    fp8_name: str = ""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        unit = 32 if self.fp8_recipe == "mx" else 16
+        if (
+            self.fp8_recipe is None
+            or self.bias is not None
+            or x.shape[-1] % unit
+            or self.out_features % unit
+            or x.numel() // x.shape[-1] % unit
+        ):
+            return super().forward(x)
+        shape = x.shape
+        with torch.autocast(x.device.type, enabled=False):
+            y = _FP8Linear.apply(x.reshape(-1, shape[-1]), self.weight, self.fp8_recipe, self.fp8_name)
+        return y.view(*shape[:-1], self.out_features)
+
+
+def convert_to_fp8(model: nn.Module, recipe: str | None) -> list[str]:
+    """Run the q/k/v/o and gate/up/down projections of Rosette / Scape / Corolla in FP8 (`recipe=None` turns it off).
+
+    埋め込み・出力ヘッド・正規化・attention の計算・出力ゲート（attn.gate_proj）・入力注入・Corolla Readout・
+    型ごとのパラメータは元の精度のまま（設計書 §5.2）。
+
+    Args:
+        model (nn.Module): A PrimulaModel or PrimulaForCausalLM.
+        recipe (str | None): "tensor", "mx" or None.
+
+    Returns:
+        list[str]: Names of the converted linear layers.
+
+    Raises:
+        ValueError: If `recipe` is unknown.
+    """
+    if recipe is not None and recipe not in FP8_RECIPES:
+        raise ValueError(f"recipe must be one of {FP8_RECIPES} or None, got {recipe!r}")
+    names = []
+    for mname, mod in model.named_modules():
+        kind = "attn" if isinstance(mod, PrimulaAttention) else "mlp" if isinstance(mod, PrimulaMLP) else None
+        if kind is None:
+            continue
+        for attr in _FP8_TARGETS[kind]:
+            lin = getattr(mod, attr)
+            if type(lin) is nn.Linear:
+                lin.__class__ = PrimulaFP8Linear
+            lin.fp8_recipe = recipe
+            lin.fp8_name = f"{mname}.{attr}"
+            names.append(lin.fp8_name)
+    return names
+
+
 __all__ = [
     "PrimulaCache",
+    "PrimulaFP8Linear",
+    "convert_to_fp8",
     "PrimulaForCausalLM",
     "PrimulaModel",
     "PrimulaPreTrainedModel",

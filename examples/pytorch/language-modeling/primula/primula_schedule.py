@@ -17,6 +17,8 @@
 2026-12-04 の Curator 指示: 2027-01-15 までは、平日（土日・祝日を除く）の 8:30〜17:30 は学習を止める。
 それ以降は終日学習してよい。時刻は Asia/Tokyo。
 
+試験用に、環境変数 `PRIMULA_EXTRA_BLACKOUT`（`開始/終了` の ISO 時刻をカンマ区切り）で停止枠を足せる。
+
 Usage (from the launcher):
     python primula_schedule.py wait [--margin S] [--paused FILE]
         # 起動してよいまでの秒数を出力（今すぐ起動してよければ 0）。停止枠の中、または停止枠の開始まで
@@ -43,19 +45,47 @@ def _blackout_day(d: dt.date) -> bool:
     return d <= BLACKOUT_UNTIL and d.weekday() < 5 and d not in HOLIDAYS
 
 
+def _extra_windows() -> list[tuple[dt.datetime, dt.datetime]]:
+    """Test windows from `PRIMULA_EXTRA_BLACKOUT` ("start/end,start/end", ISO times; naive = Asia/Tokyo)."""
+    import os
+
+    out = []
+    for part in filter(None, os.environ.get("PRIMULA_EXTRA_BLACKOUT", "").split(",")):
+        a, b = (dt.datetime.fromisoformat(x.strip()) for x in part.split("/"))
+        a = a if a.tzinfo else a.replace(tzinfo=TZ)
+        b = b if b.tzinfo else b.replace(tzinfo=TZ)
+        out.append((a, b))
+    return out
+
+
+def _windows_around(now: dt.datetime) -> list[tuple[dt.datetime, dt.datetime]]:
+    """Blackout windows that end after `now` (regular ones up to BLACKOUT_UNTIL plus the test windows)."""
+    wins = [w for w in _extra_windows() if w[1] > now]
+    d = now.date()
+    while d <= BLACKOUT_UNTIL:
+        if _blackout_day(d):
+            a, b = dt.datetime.combine(d, BLACKOUT_START, TZ), dt.datetime.combine(d, BLACKOUT_END, TZ)
+            if b > now:
+                wins.append((a, b))
+                break
+        d += dt.timedelta(days=1)
+    return sorted(wins)
+
+
 def in_blackout(now: dt.datetime | None = None) -> bool:
     """Return True when `now` (Asia/Tokyo) is inside a blackout window."""
     now = (now or dt.datetime.now(TZ)).astimezone(TZ)
-    return _blackout_day(now.date()) and BLACKOUT_START <= now.time() < BLACKOUT_END
+    return any(a <= now < b for a, b in _windows_around(now))
 
 
 def seconds_until_allowed(now: dt.datetime | None = None) -> float:
     """Seconds until the current blackout window ends (0 when training is allowed now)."""
     now = (now or dt.datetime.now(TZ)).astimezone(TZ)
-    if not in_blackout(now):
-        return 0.0
-    end = dt.datetime.combine(now.date(), BLACKOUT_END, TZ)
-    return (end - now).total_seconds()
+    t = now
+    for a, b in _windows_around(now):  # sorted; adjacent / overlapping windows are chained
+        if a <= t < b:
+            t = b
+    return (t - now).total_seconds()
 
 
 def seconds_until_blackout(now: dt.datetime | None = None) -> float:
@@ -63,14 +93,8 @@ def seconds_until_blackout(now: dt.datetime | None = None) -> float:
     now = (now or dt.datetime.now(TZ)).astimezone(TZ)
     if in_blackout(now):
         return 0.0
-    d = now.date()
-    while d <= BLACKOUT_UNTIL:
-        if _blackout_day(d):
-            start = dt.datetime.combine(d, BLACKOUT_START, TZ)
-            if start > now:
-                return (start - now).total_seconds()
-        d += dt.timedelta(days=1)
-    return float("inf")
+    starts = [a for a, b in _windows_around(now) if a > now]
+    return (min(starts) - now).total_seconds() if starts else float("inf")
 
 
 def next_resume_time(now: dt.datetime | None = None) -> dt.datetime | None:

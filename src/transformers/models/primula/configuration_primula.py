@@ -20,9 +20,9 @@ Rosette（Prelude）→ Scape（重みを共有した Core を R 回）→ Corol
 * Pollination Attention: 各ループの Query は、直前の別の型のループが作った K/V を読む（自分の K/V は読まない）
 * Corolla Readout: 最後の pin と最後の thrum の状態を和と差に分けて読み出す
 
-代理実験（設計書 §3.5）の各アームは、次の設定の組み合わせで表す。
+代理実験（設計書 §3.5）の各構成は、次の設定の組み合わせで表す。
 
-| アーム | scape_layers | type_params | thrum_window | pollination | readout |
+| 構成 | scape_layers | type_params | thrum_window | pollination | readout |
 |---|---|---|---|---|---|
 | A | 0（dense） | — | — | — | — |
 | B / I | >0 | False | None | False | "last" |

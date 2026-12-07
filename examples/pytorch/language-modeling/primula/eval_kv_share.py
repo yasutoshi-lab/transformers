@@ -54,8 +54,8 @@ from transformers.models.primula.modeling_primula import (
 )
 
 
-def load_model(run: Path, dev) -> PrimulaForCausalLM:
-    ck = sorted(run.glob("ckpt-*/state.pt"), key=lambda p: int(p.parent.name.split("-")[1]))[-1]
+def load_model(run: Path, dev, ckpt: Path | None = None) -> PrimulaForCausalLM:
+    ck = ckpt or sorted(run.glob("ckpt-*/state.pt"), key=lambda p: int(p.parent.name.split("-")[1]))[-1]
     cfg = PrimulaConfig.from_json_file(str(ck.parent / "config.json"))
     cfg.attn_backend = "sdpa"
     m = PrimulaForCausalLM(cfg)
@@ -188,7 +188,8 @@ def nll_from_logits(logits: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--run", type=Path, default=None, help="run dir (its newest ckpt-*)")
+    p.add_argument("--ckpt", type=Path, default=None, help="a specific state.pt (overrides --run)")
     p.add_argument("--pack", type=Path, default=Path("~/primula-work/pack").expanduser())
     p.add_argument("--lang", nargs="+", default=["ja", "en"])
     p.add_argument("--loops", nargs="+", type=int, default=[2, 3, 4])
@@ -203,7 +204,9 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     dev = torch.device("cuda")
-    model = load_model(a.run, dev)
+    if a.run is None and a.ckpt is None:
+        raise SystemExit("give --run or --ckpt")
+    model = load_model(a.run, dev, a.ckpt)
     rows = []
     for lang in a.lang:
         docs = load_docs(a.pack, lang, a.docs, a.length)
@@ -237,7 +240,7 @@ def main() -> None:
             for sw in a.switch:
                 nn_ = acc[(sw, "normal")][0] / acc[(sw, "normal")][1]
                 tn = acc[(sw, "terminal")][0] / acc[(sw, "terminal")][1]
-                row = {"run": a.run.name, "lang": lang, "R": R, "switch": sw, "tokens": acc[(sw, "normal")][1],
+                row = {"run": (a.ckpt or a.run).parent.name if a.ckpt else a.run.name, "lang": lang, "R": R, "switch": sw, "tokens": acc[(sw, "normal")][1],
                        "nll_normal": nn_, "nll_terminal": tn, "degradation": tn - nn_, "seconds": time.time() - t0}
                 rows.append(row)
                 print(json.dumps(row), flush=True)

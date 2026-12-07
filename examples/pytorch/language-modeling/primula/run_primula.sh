@@ -4,6 +4,8 @@
 # checkpoint から再開する。DONE で終了する。
 # 異常終了（終了コード ≠ 0）と、停止枠の判定の失敗では再起動せずに止まる（原因を確かめてから手で再開する）。
 # trainer の引数に --blackout 0 があれば停止枠を無視し、--blackout-margin S があれば launcher も同じ margin を使う。
+# 環境変数 PRIMULA_MAX_RESTARTS（既定 0）を 1 以上にすると、異常終了のあと 5 分待って、その回数まで checkpoint から
+# 再開する（夜間の一時的な失敗向け。同じ原因で落ち続ける場合に備えて回数を限る）。
 #
 # Usage: run_primula.sh <out-dir> <nproc> -- <train_primula.py の引数（--out を除く）>
 set -u
@@ -21,6 +23,8 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
   esac
 done
 mkdir -p "$OUT"
+MAX_RESTARTS=${PRIMULA_MAX_RESTARTS:-0}
+RESTARTS=0
 while true; do
   if [ -f "$OUT/DONE" ]; then echo "[launcher] DONE"; exit 0; fi
   if [ "$BLACKOUT" != "0" ]; then
@@ -38,7 +42,15 @@ while true; do
   echo "[launcher] $(date '+%F %T') start"
   "$PY" -m torch.distributed.run --standalone --nproc_per_node "$NPROC" "$HERE/train_primula.py" --out "$OUT" "$@"
   RC=$?
-  if [ $RC -ne 0 ]; then echo "[launcher] $(date '+%F %T') trainer exited with $RC, stopping"; exit $RC; fi
+  if [ $RC -ne 0 ]; then
+    if [ "$RESTARTS" -lt "$MAX_RESTARTS" ]; then
+      RESTARTS=$((RESTARTS + 1))
+      echo "[launcher] $(date '+%F %T') trainer exited with $RC, restart $RESTARTS/$MAX_RESTARTS in 300s"
+      sleep 300
+      continue
+    fi
+    echo "[launcher] $(date '+%F %T') trainer exited with $RC, stopping"; exit $RC
+  fi
   if [ -f "$OUT/DONE" ]; then echo "[launcher] DONE"; exit 0; fi
   if [ ! -f "$OUT/PAUSED" ]; then echo "[launcher] trainer stopped without PAUSED/DONE (max-steps?), stopping"; exit 0; fi
 done
