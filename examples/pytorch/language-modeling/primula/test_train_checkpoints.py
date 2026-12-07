@@ -277,3 +277,51 @@ def test_eager_modules_restores_compile():
     with tp.eager_modules(m):
         assert all(x._compiled_call_impl is None for x in m.modules())
     assert all(x._compiled_call_impl is not None for x in compiled)
+
+
+def test_watch_parent_exits_when_parent_dies(tmp_path):
+    """A worker whose torchrun agent was killed (-9) exits by itself instead of training on as an orphan."""
+    import os
+    import signal
+    import subprocess
+    import time
+
+    here = Path(tp.__file__).parent
+    child = (f"import sys, time; sys.path.insert(0, {str(here)!r}); import train_primula as t; "
+             f"t.watch_parent(0.2); open({str(tmp_path / 'ready')!r}, 'w').close(); time.sleep(60)")
+    parent = (f"import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', {child!r}], "
+              f"start_new_session=True); print(p.pid, flush=True); time.sleep(60)")
+    pp = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, text=True)
+    cpid = int(pp.stdout.readline())
+    for _ in range(600):
+        if (tmp_path / "ready").exists():
+            break
+        time.sleep(0.1)
+    assert (tmp_path / "ready").exists()
+    pp.send_signal(signal.SIGKILL)
+    pp.wait()
+    for _ in range(50):
+        try:
+            os.kill(cpid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(cpid, signal.SIGKILL)
+        raise AssertionError("orphaned worker kept running")
+
+
+def test_fp8_probe_rows_without_touching_grads():
+    """The FP8 monitor pass records forward and backward rows and leaves `.grad` alone (no DDP sync involved)."""
+    from transformers.models.primula.modeling_primula import convert_to_fp8
+
+    m, _ = tiny()
+    m.zero_grad(set_to_none=True)
+    convert_to_fp8(m, "tensor")
+    ids = torch.randint(0, 61, (1, 48))
+    pos = torch.arange(48)[None]
+    rows = tp.fp8_probe(m, ids, pos, seed=1, R=3, full=True, length=32)
+    kinds = {r["kind"] for r in rows}
+    assert {"x", "w", "dy", "wt", "dyt", "xt"} <= kinds
+    assert all(p.grad is None for p in m.parameters())
+    assert not tp.FP8_MONITOR["on"] and tp.FP8_MONITOR["rows"] == []

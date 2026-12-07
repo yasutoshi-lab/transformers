@@ -667,7 +667,8 @@ class PrimulaModelOutput(ModelOutput):
         last_hidden_state: `(B, T, d)` final normalised hidden states.
         past_key_values: `PrimulaCache` when `use_cache`.
         loop_states: Per-loop final Scape states `[(B, T, d)] * R` when `output_loop_states`.
-        loop_kvs: Per-loop projected K/V lists when `output_loop_states` (diagnostics of design §6.2).
+        loop_kvs: Per-loop projected K/V lists when `output_loop_states` (diagnostics of design §6.2); None for the
+            last loop (it passes no K/V on) and without pollination.
     """
 
     last_hidden_state: torch.Tensor | None = None
@@ -963,7 +964,7 @@ class PrimulaModel(PrimulaPreTrainedModel):
                         kv_out.append((res[1], res[2]) if len(res) == 3 else None)
                     if output_loop_states:
                         loop_states.append(s)
-                        loop_kvs.append(kv_out if cfg.pollination else None)
+                        loop_kvs.append(kv_out if need_out else None)  # the last loop passes no K/V on
                     if tau == PIN:
                         last_pin = s
                     else:
@@ -1251,7 +1252,9 @@ def _quant_mx(x: torch.Tensor, fmt: torch.dtype, block: int = 32) -> tuple[torch
     xb = x.float().view(R, K // block, block)
     amax = xb.abs().amax(-1)
     e = torch.floor(torch.log2(amax.clamp_min(2.0**-126))) - _fp8_emax(fmt)
-    e = e.clamp(-127, 127)
+    # -126, not e8m0's -127: 2^-127 is subnormal in fp32 and compiled (Triton) kernels flush it to zero, so an all-zero
+    # block (e.g. the gradient of a position without a label) became 0 / 0 = NaN
+    e = e.clamp(-126, 127)
     scale = torch.exp2(e)
     q = (xb / scale[..., None]).clamp(-_fp8_max(fmt), _fp8_max(fmt)).to(fmt).view(R, K)
     return q, scale
@@ -1312,6 +1315,9 @@ def _fp8_gemm(a: torch.Tensor, bt: torch.Tensor, fa: torch.dtype, fb: torch.dtyp
 class _FP8Linear(torch.autograd.Function):
     """`x @ W.T` with E4M3 activations / weights and E5M2 output gradients (design §5.2).
 
+    mx では出力勾配も E4M3 にする。cuBLAS の MXFP8（BlockWise1x32）は E4M3 同士の積しか受け付けず（torch 2.14.1 で
+    確認）、32 要素ごとのスケールで勾配の範囲を賄う。
+
     スケールは呼び出しごとにその場で求め、履歴を持たない。逆向きでは保存した入力（量子化前）から量子化し直すので、
     activation checkpointing の再計算でも同じ量子化になる。
     """
@@ -1328,12 +1334,13 @@ class _FP8Linear(torch.autograd.Function):
     def backward(ctx, gy):
         x, weight = ctx.saved_tensors
         tag = (ctx.name, ctx.where)
+        fg = torch.float8_e5m2 if ctx.recipe == "tensor" else torch.float8_e4m3fn
         gx = gw = None
         if ctx.needs_input_grad[0]:
-            gx = _fp8_gemm(gy, weight.t().contiguous(), torch.float8_e5m2, torch.float8_e4m3fn, ctx.recipe,
+            gx = _fp8_gemm(gy, weight.t().contiguous(), fg, torch.float8_e4m3fn, ctx.recipe,
                            torch.bfloat16, (*tag, "dy", "wt")).to(x.dtype)
         if ctx.needs_input_grad[1]:
-            gw = _fp8_gemm(gy.t().contiguous(), x.t().contiguous(), torch.float8_e5m2, torch.float8_e4m3fn,
+            gw = _fp8_gemm(gy.t().contiguous(), x.t().contiguous(), fg, torch.float8_e4m3fn,
                            ctx.recipe, torch.float32, (*tag, "dyt", "xt")).to(weight.dtype)
         return gx, gw, None, None
 
@@ -1359,8 +1366,14 @@ class PrimulaFP8Linear(nn.Linear):
         ):
             return super().forward(x)
         shape = x.shape
+        if torch.is_autocast_enabled(x.device.type):
+            # like autocast for nn.Linear: the saved input is bf16 (RMSNorm returns fp32; saving that doubles memory)
+            x = x.to(torch.get_autocast_dtype(x.device.type))
         with torch.autocast(x.device.type, enabled=False):
-            y = _FP8Linear.apply(x.reshape(-1, shape[-1]), self.weight, self.fp8_recipe, self.fp8_name)
+            # the name is for the monitor only (eager); reading it while compiling would guard on it and recompile
+            # every layer (each has its own name) until dynamo's recompile limit drops the rest to eager
+            name = "" if torch.compiler.is_compiling() else self.fp8_name
+            y = _FP8Linear.apply(x.reshape(-1, shape[-1]), self.weight, self.fp8_recipe, name)
         return y.view(*shape[:-1], self.out_features)
 
 

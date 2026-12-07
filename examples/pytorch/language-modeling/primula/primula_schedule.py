@@ -60,9 +60,12 @@ def _extra_windows() -> list[tuple[dt.datetime, dt.datetime]]:
 
 def _windows_around(now: dt.datetime) -> list[tuple[dt.datetime, dt.datetime]]:
     """Blackout windows that end after `now` (regular ones up to BLACKOUT_UNTIL plus the test windows)."""
+    import os
+
     wins = [w for w in _extra_windows() if w[1] > now]
     d = now.date()
-    while d <= BLACKOUT_UNTIL:
+    # PRIMULA_REGULAR_BLACKOUT=0 drops the regular windows (Curator-approved GPU tests inside them; test windows stay)
+    while d <= BLACKOUT_UNTIL and os.environ.get("PRIMULA_REGULAR_BLACKOUT", "1") != "0":
         if _blackout_day(d):
             a, b = dt.datetime.combine(d, BLACKOUT_START, TZ), dt.datetime.combine(d, BLACKOUT_END, TZ)
             if b > now:

@@ -58,6 +58,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -669,6 +670,63 @@ def save_ckpt(out: Path, step: int, model, opt, keep: int, run: dict | None = No
 # ---------------------------------------------------------------------------
 
 
+def fp8_probe(model, ids, pos, seed: int, R: int, full: bool, length: int) -> list[dict]:
+    """FP8 underflow / saturation rows of one eager forward + backward of the first `length` tokens (design §5.2).
+
+    監視の統計は Python 側で集めるので compile したブロックを eager で回す必要がある。学習の micro-step を eager で
+    回すと 4K 系列ではメモリが足りない（2B・1 GPU で 95 GiB を超えた）ので、step の後に短い系列で別に流す。
+    勾配は埋め込みに対する `torch.autograd.grad` で取り、`.grad` と DDP の同期には触れない（rank 0 だけで呼べる）。
+    activation checkpointing の再計算で記録された forward の行（x / w）は落とす。
+
+    Args:
+        model: The unwrapped PrimulaForCausalLM (not the DDP wrapper).
+        ids (torch.Tensor): `(1, T)` token ids.
+        pos (torch.Tensor): `(1, T)` position ids.
+        seed (int): Loop seed of the sample.
+        R (int): Number of loops.
+        full (bool): Full backprop (warmup) or TBPTT.
+        length (int): Tokens to use.
+
+    Returns:
+        list[dict]: Monitor rows (`fp8_summary` input).
+    """
+    emb = model.get_input_embeddings().weight
+    ids, pos = ids[:, :length], pos[:, :length]
+    FP8_MONITOR.update(on=True, rows=[])
+    try:
+        with eager_modules(model):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                o = model(ids, labels=ids, position_ids=pos, num_loops=R, loop_seed=seed, full_backprop=full,
+                          loss_reduction="sum")
+            n_fwd = len(FP8_MONITOR["rows"])
+            torch.autograd.grad(o.loss, [emb])
+        rows = FP8_MONITOR["rows"]
+        return rows[:n_fwd] + [r for r in rows[n_fwd:] if r["kind"] not in ("x", "w")]
+    finally:
+        FP8_MONITOR.update(on=False, rows=[])
+
+
+def watch_parent(interval: float = 5.0) -> threading.Thread:
+    """Exit this process when its parent (the torchrun agent) is gone.
+
+    torchrun は worker を別セッション（start_new_session）で起動するので、agent が kill -9 などで落ちても worker は
+    残り、書き込みロックと GPU を握ったまま学習を続ける。親が変わったら（孤児になったら）すぐに os._exit する。
+    書きかけの checkpoint は .tmp-* のまま残り、次の起動の clean_tmp が消す。
+    """
+    ppid = os.getppid()
+
+    def run() -> None:
+        while True:
+            time.sleep(interval)
+            if os.getppid() != ppid:
+                print(f"[train] parent {ppid} is gone, exiting", file=sys.stderr, flush=True)
+                os._exit(1)
+
+    t = threading.Thread(target=run, name="watch-parent", daemon=True)
+    t.start()
+    return t
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model-config", type=Path, required=True)
@@ -710,6 +768,8 @@ def main() -> None:
     p.add_argument("--max-steps-this-run", type=int, default=0, help="stop after this many steps (smoke)")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--fp8", choices=["none", "tensor", "mx"], default="none", help="design §5.2")
+    p.add_argument("--fp8-probe-len", type=int, default=2048,
+                   help="tokens of the eager FP8 monitor pass (a full 4K eager pass does not fit next to training)")
     p.add_argument("--init-from", type=Path, default=None,
                    help="state.pt to start from when --out has no checkpoint (FP8 branch)")
     p.add_argument("--stop-at-step", type=int, default=0, help="finish (DONE) after this step (branch end)")
@@ -717,6 +777,11 @@ def main() -> None:
     if not 1 <= a.keep <= 9:
         p.error("--keep must be 1..9 (fewer than 10 rolling checkpoints)")
 
+    # flex attention compiles one graph per (grad mode, window, sequence length): training, eval, loop stats and the
+    # 2K FP8 monitor pass need more than dynamo's default 8, past which it silently runs the rest eagerly
+    torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 64)
+    if "TORCHELASTIC_RUN_ID" in os.environ:  # launched by torchrun
+        watch_parent()
     dist.init_process_group("nccl", timeout=dt.timedelta(minutes=30))
     rank, world = dist.get_rank(), dist.get_world_size()
     local = int(os.environ.get("LOCAL_RANK", 0))
@@ -923,26 +988,16 @@ def main() -> None:
         r_count = {r: 0 for r in choices}
         monitor = a.monitor_every and (step % a.monitor_every == 0 or step == a.total_steps - 1) and rank == 0
         for micro, (name, ids, pos, seed, R) in enumerate(samples):
-            # FP8 monitor: micro 0 of a monitor step runs the compiled blocks (MLP, norms) eagerly: the statistics are
-            # Python-side and would split or re-specialise the compiled graphs. Flex attention stays compiled.
-            fp8_mon = bool(monitor and a.fp8 != "none" and micro == 0)
-            FP8_MONITOR.update(on=fp8_mon, rows=[])
             ids, pos = ids[None].to(dev, non_blocking=True), pos[None].to(dev, non_blocking=True)
             sync = micro == accum - 1
             ctx = ddp.no_sync() if not sync else torch.enable_grad()
-            with ctx, (eager_modules(model) if fp8_mon else contextlib.nullcontext()):
+            with ctx:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     o = ddp(ids, labels=ids, position_ids=pos, num_loops=R, loop_seed=seed, full_backprop=full,
                             loss_reduction="sum")
-                n_fwd = len(FP8_MONITOR["rows"])
                 (o.loss * (world / n_tok)).backward()
             sub_loss[name] += torch.stack([o.loss.detach().double(), o.num_loss_tokens.double()])
             r_count[R] += 1
-            if fp8_mon:
-                rows = FP8_MONITOR["rows"]
-                # checkpointing re-runs the forward inside backward: keep forward rows only from the real forward
-                fp8_rows = rows[:n_fwd] + [r for r in rows[n_fwd:] if r["kind"] not in ("x", "w")]
-                FP8_MONITOR.update(on=False, rows=[])
         before = snapshot(model) if monitor else None
         mstats = model_stats(model) if monitor else None
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip if a.clip > 0 else float("inf"))
@@ -981,8 +1036,10 @@ def main() -> None:
             print(json.dumps(row), flush=True)
         if monitor:
             row = {"step": step + 1, "model": mstats, "update": update_stats(model, before)}
-            if a.fp8 != "none":
-                row["fp8"] = fp8_summary(fp8_rows)
+            if a.fp8 != "none":  # after zero_grad: the probe's eager pass has the gradient memory to itself
+                name0, ids0, pos0, seed0, R0 = samples[0]
+                row["fp8"] = fp8_summary(fp8_probe(model, ids0[None].to(dev), pos0[None].to(dev), seed0, R0, full,
+                                                   a.fp8_probe_len))
             mon.write(json.dumps(row) + "\n")
             mon.flush()
             del before

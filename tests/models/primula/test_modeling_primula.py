@@ -892,3 +892,39 @@ def test_fp8_monitor_tags_with_checkpointing():
         return collections.Counter((q["name"], q["where"], q["kind"]) for q in r)
 
     assert rows(True) == rows(False)
+
+
+def test_fp8_linear_compiles_once_for_all_layers():
+    """Layers differ only in `fp8_name`: one compiled graph serves all (no per-layer recompile up to dynamo's limit)."""
+    import torch._dynamo
+    from torch._dynamo.testing import CompileCounter
+
+    import transformers.models.primula.modeling_primula as mp
+
+    torch._dynamo.reset()
+    layers = []
+    for i in range(3):
+        lin = torch.nn.Linear(32, 32, bias=False)
+        lin.__class__ = mp.PrimulaFP8Linear
+        lin.fp8_recipe, lin.fp8_name = "tensor", f"layer{i}"
+        layers.append(lin)
+    cnt = CompileCounter()
+    fn = torch.compile(lambda lin, x: lin(x), backend=cnt)
+    x = torch.randn(16, 32, requires_grad=True)
+    for lin in layers:
+        fn(lin, x).sum().backward()
+    assert cnt.frame_count == 1
+    torch._dynamo.reset()
+
+
+def test_fp8_mx_zero_block_has_a_normal_scale():
+    """An all-zero block gets a normal fp32 scale (2^-126): compiled kernels flush 2^-127 to zero (0 / 0 = NaN)."""
+    import transformers.models.primula.modeling_primula as mp
+
+    x = torch.zeros(2, 64)
+    x[1, 32:] = torch.randn(32)
+    q, s = mp._quant_mx(x, torch.float8_e4m3fn)
+    assert torch.isfinite(q.float()).all()
+    assert float(s.min()) >= 2.0**-126
+    qc, sc = torch.compile(mp._quant_mx)(x, torch.float8_e4m3fn)
+    assert torch.isfinite(qc.float()).all() and torch.equal(sc, s)
