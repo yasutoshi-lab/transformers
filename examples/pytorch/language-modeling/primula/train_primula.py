@@ -57,6 +57,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -748,7 +749,7 @@ def main() -> None:
     p.add_argument("--loop-choices", default="2,3,4")
     p.add_argument("--loop-probs", default="0.60,0.25,0.15")
     p.add_argument("--seed", type=int, default=20261204)
-    p.add_argument("--save-every", type=int, default=100)
+    p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--keep", type=int, default=8, help="rolling checkpoints to keep, 1..9 (milestones are separate)")
     p.add_argument("--milestones", default="2000,3000,3500",
                    help="steps archived under out/milestones (e.g. the end of full backprop, the FP8 branch point)")
@@ -773,6 +774,10 @@ def main() -> None:
     p.add_argument("--init-from", type=Path, default=None,
                    help="state.pt to start from when --out has no checkpoint (FP8 branch)")
     p.add_argument("--stop-at-step", type=int, default=0, help="finish (DONE) after this step (branch end)")
+    p.add_argument("--hf-upload-repo", default="",
+                   help="private HF repo for the resumable state of --hf-upload-steps (empty = no upload)")
+    p.add_argument("--hf-upload-steps", default="10000,20000,30000",
+                   help="milestone steps whose state.pt (weights + optimizer) goes to --hf-upload-repo")
     a = p.parse_args()
     if not 1 <= a.keep <= 9:
         p.error("--keep must be 1..9 (fewer than 10 rolling checkpoints)")
@@ -847,6 +852,24 @@ def main() -> None:
 
     def is_ms(step: int) -> bool:
         return is_milestone(step, milestones, a.milestone_every)
+
+    hf_steps = {int(x) for x in a.hf_upload_steps.split(",") if x} if a.hf_upload_repo else set()
+    if any(not is_ms(s) for s in hf_steps):
+        raise SystemExit("--hf-upload-steps must be milestones (the upload reads out/milestones/)")
+
+    def hf_upload(step: int) -> None:
+        """Rank 0: upload the milestone of `step` in a separate session (hf_upload_ckpt.py; training does not wait)."""
+        ck = a.out / "milestones" / f"ckpt-{step:07d}"
+        if rank != 0 or not (ck / "state.pt").exists() or (a.out / "hf-upload" / f"{ck.name}.done").exists():
+            return
+        (a.out / "hf-upload").mkdir(exist_ok=True)
+        with open(a.out / "hf-upload" / f"{ck.name}.log", "a") as lf:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().parent / "hf_upload_ckpt.py"), "--out", str(a.out),
+                 "--ckpt", str(ck), "--repo", a.hf_upload_repo],
+                stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+            )
+        print(f"[hf-upload] started {ck.name} -> {a.hf_upload_repo}", flush=True)
 
     def apply(st: dict) -> None:
         saved = st.get("run")
@@ -953,6 +976,9 @@ def main() -> None:
 
     def ckpt_extra() -> dict:
         return {"skipped": skipped, "extra_seconds": extra_seconds, "step_seconds_max": step_seconds_max}
+    for s in sorted(hf_steps):  # uploads cut off by a crash or a pause (a finished one is skipped)
+        if s <= start:
+            hf_upload(s)
     for step in range(start, end_step):
         if maybe_pause(step, step_seconds):
             resume = primula_schedule.next_resume_time() if rank == 0 else None  # fixed before the save
@@ -1058,6 +1084,8 @@ def main() -> None:
         ms = is_ms(step + 1)
         if (step + 1) % a.save_every == 0 or step + 1 == end_step or ms:
             save_all(step + 1, ms)
+        if step + 1 in hf_steps:
+            hf_upload(step + 1)
         extra_seconds = max(extra_seconds, time.perf_counter() - t_extra)
         if rank == 0:
             write_timing(a.out, {"step_seconds_max": step_seconds_max, "extra_seconds": extra_seconds})

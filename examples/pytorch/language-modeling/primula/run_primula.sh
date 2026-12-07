@@ -5,7 +5,9 @@
 # 異常終了（終了コード ≠ 0）と、停止枠の判定の失敗では再起動せずに止まる（原因を確かめてから手で再開する）。
 # trainer の引数に --blackout 0 があれば停止枠を無視し、--blackout-margin S があれば launcher も同じ margin を使う。
 # 環境変数 PRIMULA_MAX_RESTARTS（既定 0）を 1 以上にすると、異常終了のあと 5 分待って、その回数まで checkpoint から
-# 再開する（夜間の一時的な失敗向け。同じ原因で落ち続ける場合に備えて回数を限る）。
+# 再開する（夜間の一時的な失敗向け。同じ原因で落ち続ける場合に備えて回数を限る）。回数は「checkpoint が進まないまま
+# 続けて落ちた回数」で、前の起動から新しい checkpoint が保存されていれば 0 に戻す（長い学習で通算の失敗が上限に
+# 達して止まらないように）。
 #
 # Usage: run_primula.sh <out-dir> <nproc> -- <train_primula.py の引数（--out を除く）>
 set -u
@@ -24,7 +26,19 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
 done
 mkdir -p "$OUT"
 MAX_RESTARTS=${PRIMULA_MAX_RESTARTS:-0}
+RESTART_DELAY=${PRIMULA_RESTART_DELAY:-300}
 RESTARTS=0
+latest_step() {  # newest checkpoint step under OUT (rolling or milestone), 0 when there is none
+  local d n best=0
+  for d in "$OUT"/ckpt-* "$OUT"/milestones/ckpt-*; do
+    [ -f "$d/state.pt" ] || continue
+    n=${d##*ckpt-}
+    case "$n" in ''|*[!0-9]*) continue ;; esac
+    n=$((10#$n))
+    [ "$n" -gt "$best" ] && best=$n
+  done
+  echo "$best"
+}
 while true; do
   if [ -f "$OUT/DONE" ]; then echo "[launcher] DONE"; exit 0; fi
   if [ "$BLACKOUT" != "0" ]; then
@@ -39,14 +53,20 @@ while true; do
     fi
   fi
   rm -f "$OUT/PAUSED"
-  echo "[launcher] $(date '+%F %T') start"
+  START_STEP=$(latest_step)
+  echo "[launcher] $(date '+%F %T') start (latest checkpoint step $START_STEP)"
   "$PY" -m torch.distributed.run --standalone --nproc_per_node "$NPROC" "$HERE/train_primula.py" --out "$OUT" "$@"
   RC=$?
   if [ $RC -ne 0 ]; then
+    NOW_STEP=$(latest_step)
+    if [ "$NOW_STEP" -gt "$START_STEP" ] && [ "$RESTARTS" -gt 0 ]; then
+      echo "[launcher] $(date '+%F %T') checkpoint advanced $START_STEP -> $NOW_STEP since the last start: restart count reset"
+      RESTARTS=0
+    fi
     if [ "$RESTARTS" -lt "$MAX_RESTARTS" ]; then
       RESTARTS=$((RESTARTS + 1))
-      echo "[launcher] $(date '+%F %T') trainer exited with $RC, restart $RESTARTS/$MAX_RESTARTS in 300s"
-      sleep 300
+      echo "[launcher] $(date '+%F %T') trainer exited with $RC, restart $RESTARTS/$MAX_RESTARTS in ${RESTART_DELAY}s"
+      sleep "$RESTART_DELAY"
       continue
     fi
     echo "[launcher] $(date '+%F %T') trainer exited with $RC, stopping"; exit $RC

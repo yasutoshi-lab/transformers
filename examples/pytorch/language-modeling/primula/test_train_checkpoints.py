@@ -325,3 +325,91 @@ def test_fp8_probe_rows_without_touching_grads():
     assert {"x", "w", "dy", "wt", "dyt", "xt"} <= kinds
     assert all(p.grad is None for p in m.parameters())
     assert not tp.FP8_MONITOR["on"] and tp.FP8_MONITOR["rows"] == []
+
+
+def test_launcher_resets_restart_count_when_checkpoint_advances(tmp_path):
+    """run_primula.sh: PRIMULA_MAX_RESTARTS counts failures in a row without a new checkpoint."""
+    import os
+    import subprocess
+
+    out, runs = tmp_path / "out", tmp_path / "runs"
+    # fake python: run 1 fails without saving, run 2 saves step 100 and fails, run 3 fails without saving
+    fake = tmp_path / "fakepy"
+    fake.write_text(
+        "#!/usr/bin/env bash\n"
+        f'n=$(( $(cat {runs} 2>/dev/null || echo 0) + 1 )); echo $n > {runs}\n'
+        f'if [ $n -eq 2 ]; then mkdir -p {out}/ckpt-0000100; touch {out}/ckpt-0000100/state.pt; fi\n'
+        "exit 1\n"
+    )
+    fake.chmod(0o755)
+    sh = Path(tp.__file__).parent / "run_primula.sh"
+    env = {**os.environ, "PY": str(fake), "PRIMULA_MAX_RESTARTS": "1", "PRIMULA_RESTART_DELAY": "0"}
+    r = subprocess.run(["bash", str(sh), str(out), "2", "--", "--blackout", "0"], env=env, capture_output=True,
+                       text=True, timeout=60)
+    assert r.returncode == 1
+    assert runs.read_text().strip() == "3"  # without the reset the launcher would stop after run 2
+    assert "restart count reset" in r.stdout
+
+
+class _FakeHub:
+    """Stand-in for huggingface_hub.HfApi (records uploads; `private` decides whether the repo is private)."""
+
+    private = True
+    files: dict = {}
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def create_repo(self, repo, repo_type, private, exist_ok):
+        assert private
+
+    def repo_info(self, repo, repo_type):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(private=_FakeHub.private)
+
+    def upload_folder(self, repo_id, repo_type, folder_path, path_in_repo, allow_patterns, commit_message):
+        for name in allow_patterns:
+            _FakeHub.files[f"{path_in_repo}/{name}"] = (Path(folder_path) / name).stat().st_size
+
+    def get_paths_info(self, repo, paths):
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(path=p, size=_FakeHub.files[p]) for p in paths if p in _FakeHub.files]
+
+
+def _run_upload(monkeypatch, out, ck):
+    import hf_upload_ckpt
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _FakeHub)
+    monkeypatch.setattr(sys, "argv", ["x", "--out", str(out), "--ckpt", str(ck), "--repo", "u/r", "--wait", "0"])
+    hf_upload_ckpt.main()
+
+
+def test_hf_upload_marks_done_and_skips_next_time(tmp_path, monkeypatch):
+    import json
+
+    out = tmp_path / "out"
+    ck = out / "milestones" / "ckpt-0010000"
+    ck.mkdir(parents=True)
+    (ck / "state.pt").write_bytes(b"x" * 1000)
+    _FakeHub.private, _FakeHub.files = True, {}
+    _run_upload(monkeypatch, out, ck)
+    assert _FakeHub.files == {"ckpt-0010000/state.pt": 1000, "ckpt-0010000/meta.json": (ck / "meta.json").stat().st_size}
+    done = json.loads((out / "hf-upload" / "ckpt-0010000.done").read_text())
+    assert done["repo"] == "u/r" and len(done["sha256"]) == 64
+    _FakeHub.files = {}
+    _run_upload(monkeypatch, out, ck)  # already done: nothing is uploaded again
+    assert _FakeHub.files == {}
+
+
+def test_hf_upload_refuses_a_public_repo(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    ck = out / "milestones" / "ckpt-0010000"
+    ck.mkdir(parents=True)
+    (ck / "state.pt").write_bytes(b"x")
+    _FakeHub.private, _FakeHub.files = False, {}
+    with pytest.raises(SystemExit, match="not private"):
+        _run_upload(monkeypatch, out, ck)
+    assert _FakeHub.files == {} and not (out / "hf-upload" / "ckpt-0010000.done").exists()
