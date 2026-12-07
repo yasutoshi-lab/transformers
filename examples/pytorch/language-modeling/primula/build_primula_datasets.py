@@ -27,6 +27,9 @@
   - math / code: pack の範囲より後ろのファイル
   量は Primula の tokenizer のトークン数（bos・eos を含む）で決め、ファイル順に読んで、予算に達した文書までを入れる。
   FineWeb の ja / en は、Wikipedia と FineWeb を足した ja / en の量が `--mid-ja-share` の比になるように配分する
+* mid-distill: Mid の蒸留データ（`--distill` の yasutoshi-lab/qwen3.8-flash-next-self-distillation）から
+  reasoning_effort のラベルを外したもの（設計書 §3.3）。思考の有無は `mode` と `thinking` で残す。
+  Qwen の tokenizer で数えた `prompt_tokens`・`completion_tokens` も外す。行は全件・元の順のまま
 
 出力は `<out>/<stage>/<subset>/<split>-NNNNN-of-MMMMM.parquet`（入力 1 ファイルにつき 1 ファイル）。
 HF の Dataset Viewer のため、row group は小さく、page index 付きで書く。
@@ -241,13 +244,41 @@ def build_mid(data: Path, tokenizer: Path, pack: Path, out: Path, workers: int, 
     return res
 
 
+DISTILL_DROP = ("reasoning_effort", "prompt_tokens", "completion_tokens")
+
+
+def build_mid_distill(distill: Path, out: Path) -> dict:
+    """Distillation data for Mid-Training with the reasoning_effort label removed."""
+    files = sorted(glob.glob(str(distill / "data" / "train-*.parquet")))
+    assert files, distill
+    tables, effort = [], {}
+    for f in files:
+        t = pq.read_table(f)
+        mode, eff, think = (t.column(c).to_pylist() for c in ("mode", "reasoning_effort", "thinking"))
+        for m, e, th in zip(mode, eff, think):
+            assert (m == "no_reasoning") == (e in ("", "none")), (f, m, e)
+            assert m in ("reasoning", "no_reasoning"), (f, m)
+            assert (m == "no_reasoning") == (not th), (f, m, bool(th))
+            effort[e] = effort.get(e, 0) + 1
+        tables.append(t.drop_columns(list(DISTILL_DROP)))
+    t = pa.concat_tables(tables)
+    k = _write_shards(t, out / "mid" / "distillation")
+    modes = {}
+    for m in t.column("mode").to_pylist():
+        modes[m] = modes.get(m, 0) + 1
+    res = {"rows": t.num_rows, "files": k, "mode": modes, "source_effort": effort, "columns": t.column_names}
+    print(json.dumps({"mid-distill": res}), flush=True)
+    return res
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data", type=Path, required=True, help="snapshot dir of yasutoshi-lab/pre-train")
     p.add_argument("--tokenizer", type=Path, required=True, help="dir with tokenizer_report.json")
     p.add_argument("--pack", type=Path, required=True, help="pack dir (<subset>/<split>/manifest.json)")
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--stages", nargs="+", default=["tokenizer", "pt"], choices=["tokenizer", "pt", "mid"])
+    p.add_argument("--stages", nargs="+", default=["tokenizer", "pt"], choices=["tokenizer", "pt", "mid", "mid-distill"])
+    p.add_argument("--distill", type=Path, help="snapshot dir of yasutoshi-lab/qwen3.8-flash-next-self-distillation")
     p.add_argument("--mid-wikipedia-ja", type=float, default=0.0, help="0 = all held-out ja Wikipedia only")
     p.add_argument("--mid-wikipedia-en", type=float, default=0.78e9)
     p.add_argument("--mid-fineweb", type=float, default=0.9e9, help="FineWeb ja + en tokens")
@@ -267,6 +298,8 @@ def main() -> None:
                    "ja_share": a.mid_ja_share, "math": a.mid_math, "code": a.mid_code}
         summary["mid"] = build_mid(a.data, a.tokenizer, a.pack, a.out, a.workers, budgets)
         summary["mid_budgets"] = budgets
+    if "mid-distill" in a.stages:
+        summary["mid-distill"] = build_mid_distill(a.distill, a.out)
     (a.out / f"summary-{'-'.join(a.stages)}.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1))
     print("BUILD_DONE", flush=True)
 
