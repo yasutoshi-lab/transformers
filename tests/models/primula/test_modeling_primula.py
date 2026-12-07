@@ -93,6 +93,21 @@ def test_auto_and_roundtrip():
     torch.testing.assert_close(model(x).logits, re(x).logits)
 
 
+def test_roundtrip_keeps_trained_values():
+    """from_pretrained must not re-initialise loaded parameters (injection.delta / gate_bias were reset by fill_)."""
+    torch.manual_seed(0)
+    model = PrimulaForCausalLM(tiny_config())
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p))
+    with tempfile.TemporaryDirectory() as d:
+        model.save_pretrained(d)
+        re = PrimulaForCausalLM.from_pretrained(d)
+    sd = re.state_dict()
+    for k, v in model.state_dict().items():
+        assert torch.equal(sd[k], v), k
+
+
 def test_config_validation():
     with pytest.raises(ValueError):
         tiny_config(readout="first")

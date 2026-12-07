@@ -673,12 +673,12 @@ class PrimulaPreTrainedModel(PreTrainedModel):
         elif isinstance(module, PrimulaRMSNorm):
             nn.init.zeros_(module.weight)
         elif isinstance(module, PrimulaGatedNorm):
-            module.gate_bias.fill_(float(self.config.gated_norm_bias_init))
+            nn.init.constant_(module.gate_bias, float(self.config.gated_norm_bias_init))
         elif isinstance(module, PrimulaAttention):
             nn.init.zeros_(module.gate_bias)
         elif isinstance(module, PrimulaInjection):
             nn.init.zeros_(module.log_A)
-            module.delta.fill_(float(self.config.injection_delta_init))
+            nn.init.constant_(module.delta, float(self.config.injection_delta_init))
             nn.init.ones_(module.B)
 
     @torch.no_grad()
@@ -687,7 +687,7 @@ class PrimulaPreTrainedModel(PreTrainedModel):
 
         モジュール名と seed から決めた乱数で、各モジュールを初期化し直す。構成の違うモデル
         （例: `readout="corolla"` だけが持つ `w_d`）でも、名前が同じモジュールは同じ初期値になるので、
-        代理実験のアーム間で共通パラメータの初期値がそろう。共有（tie）された重みは最初の 1 回だけ初期化する。
+        代理実験の構成間で共通パラメータの初期値がそろう。共有（tie）された重みは最初の 1 回だけ初期化する。
 
         Args:
             seed (int): Base seed.
